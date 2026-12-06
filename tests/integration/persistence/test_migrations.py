@@ -489,6 +489,21 @@ class TestSQLiteMigrationUpgrade:
         assert await get_alembic_current(sqlite_engine) == _get_script_head()
 
     @pytest.mark.asyncio
+    async def test_upgrade_from_fork_0057_to_merged_head(self, sqlite_engine):
+        """
+        Upgrade succeeds from the previous converged fork head (0057_merge_fork_upstream_heads)
+        through upstream 0057..0067 into the new converged head.
+        """
+        async with sqlite_engine.begin() as conn:
+            await conn.run_sync(self._create_bootstrap_tables)
+
+        await run_alembic_upgrade(sqlite_engine, '0057_merge_fork_upstream_heads')
+        assert await get_alembic_current(sqlite_engine) == '0057_merge_fork_upstream_heads'
+
+        await run_alembic_upgrade(sqlite_engine, 'head')
+        assert await get_alembic_current(sqlite_engine) == _get_script_head()
+
+    @pytest.mark.asyncio
     async def test_upgrade_from_0012_adds_knowledge_base_embedding_dimension(self, sqlite_engine):
         """The PostgreSQL pgvector revision also evolves the OSS ORM schema."""
 
@@ -626,3 +641,12 @@ class TestSQLiteMigrationGetCurrent:
         # No stamp - should return None
         rev = await get_alembic_current(sqlite_engine)
         assert rev is None, f'Expected None for unstamped DB, got {rev}'
+
+
+from .test_migrations_populated_roundtrip import run_populated_roundtrip  # noqa: E402
+
+
+@pytest.mark.asyncio
+@pytest.mark.contract('migration_populated_round_trip')
+async def test_populated_historical_data_upgrade_downgrade_upgrade(sqlite_engine):
+    await run_populated_roundtrip(sqlite_engine)

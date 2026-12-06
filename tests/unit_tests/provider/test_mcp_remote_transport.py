@@ -13,7 +13,12 @@ from aiohttp import web
 from mcp import types as mcp_types
 
 from langbot.pkg.api.http.context import ExecutionContext
-from langbot.pkg.provider.tools.loaders.mcp import MCPSessionStatus, MCPToolCallTimeoutError, RuntimeMCPSession
+from langbot.pkg.provider.tools.loaders.mcp import (
+    MCPConnectionLostError,
+    MCPSessionStatus,
+    MCPToolCallTimeoutError,
+    RuntimeMCPSession,
+)
 from langbot.pkg.provider.tools.loaders.mcp_stdio import MCPSessionErrorPhase
 
 
@@ -103,6 +108,12 @@ class _TransportProbe:
                     tool_name = message.get('params', {}).get('name')
                     if tool_name == 'hang':
                         return web.Response(status=202)
+                    if tool_name == 'drop':
+                        # Same client-side outcome as a DNS/connect failure on
+                        # the tool-call POST: the HTTP request itself errors.
+                        assert request.transport is not None
+                        request.transport.abort()
+                        raise asyncio.CancelledError
                     return web.json_response(
                         {
                             'jsonrpc': '2.0',
@@ -429,5 +440,156 @@ async def test_remote_transport_closed_stream_reconnects_on_next_tool_call():
             assert session.session is not dead_session
             assert session.status == MCPSessionStatus.CONNECTED
             assert probe.streamable_messages.count('initialize') >= 2
+        finally:
+            await session.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_remote_transport_survives_multiple_caller_reconnects():
+    async with _transport_server(200) as (probe, url):
+        session = _session(url)
+        try:
+            await session.start()
+            assert session.status == MCPSessionStatus.CONNECTED
+
+            # 1st drop + caller reconnect
+            await session.session._write_stream.aclose()
+            result1 = await session.invoke_mcp_tool('health_check', {})
+            assert result1[0].text == 'healthy'
+            assert session.status == MCPSessionStatus.CONNECTED
+
+            # 2nd drop + caller reconnect
+            await session.session._write_stream.aclose()
+            result2 = await session.invoke_mcp_tool('health_check', {})
+            assert result2[0].text == 'healthy'
+            assert session.status == MCPSessionStatus.CONNECTED
+            assert len(session.get_tools()) > 0
+            assert probe.streamable_messages.count('initialize') == 3
+        finally:
+            await session.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_remote_transport_staggered_concurrent_caller_reconnect_rebuilds_once():
+    async with _transport_server(200) as (probe, url):
+        session = _session(url, tool_call_timeout_sec=2)
+        both_observed_failure = asyncio.Event()
+        replacement_init_started = asyncio.Event()
+        release_replacement_init = asyncio.Event()
+        try:
+            await session.start()
+            assert session.status == MCPSessionStatus.CONNECTED
+            dead_session = session.session
+            assert dead_session is not None
+
+            orig_trigger_reconnect = session._trigger_reconnect
+            orig_init_remote_server = session._init_remote_server
+            trigger_entries = 0
+
+            async def gated_trigger_reconnect() -> bool:
+                nonlocal trigger_entries
+                trigger_entries += 1
+                caller_index = trigger_entries
+                if trigger_entries == 2:
+                    session._trigger_reconnect = orig_trigger_reconnect  # type: ignore[method-assign]
+                    both_observed_failure.set()
+                await asyncio.wait_for(both_observed_failure.wait(), timeout=2)
+
+                if caller_index == 2:
+                    await asyncio.wait_for(replacement_init_started.wait(), timeout=2)
+                    reconnected_event = session._reconnected_event
+                    assert reconnected_event is not None and not reconnected_event.is_set()
+                    orig_wait = reconnected_event.wait
+
+                    async def tracked_wait() -> bool:
+                        reconnected_event.wait = orig_wait  # type: ignore[method-assign]
+                        release_replacement_init.set()
+                        return await orig_wait()
+
+                    reconnected_event.wait = tracked_wait  # type: ignore[method-assign]
+
+                return await orig_trigger_reconnect()
+
+            async def gated_init_remote_server() -> None:
+                session._init_remote_server = orig_init_remote_server  # type: ignore[method-assign]
+                replacement_init_started.set()
+                await asyncio.wait_for(release_replacement_init.wait(), timeout=2)
+                await orig_init_remote_server()
+
+            session._trigger_reconnect = gated_trigger_reconnect  # type: ignore[method-assign]
+            session._init_remote_server = gated_init_remote_server  # type: ignore[method-assign]
+
+            await dead_session._write_stream.aclose()
+
+            result1, result2 = await asyncio.gather(
+                session.invoke_mcp_tool('health_check', {}),
+                session.invoke_mcp_tool('health_check', {}),
+            )
+
+            assert result1[0].text == 'healthy'
+            assert result2[0].text == 'healthy'
+            assert session.session is not dead_session
+            assert session.status == MCPSessionStatus.CONNECTED
+            assert probe.streamable_messages.count('initialize') == 2
+        finally:
+            both_observed_failure.set()
+            replacement_init_started.set()
+            release_replacement_init.set()
+            await session.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_remote_transport_dropped_tool_call_fails_fast_and_reconnects():
+    """LANG-877: a transport error on a tool-call POST must not hang the call.
+
+    The MCP SDK cancels the lifecycle task that owns its TaskGroup and never
+    answers the pending request. Before the fix the call waited for the full
+    per-call timeout (which then consumed the whole Runner deadline) and the
+    retry loop exited, leaving the server without tools until someone pressed
+    "test" in the UI.
+    """
+    async with _transport_server(200) as (probe, url):
+        session = _session(url, tool_call_timeout_sec=300)
+        session._RETRY_DELAYS = [0, 0, 0]
+        try:
+            await session.start()
+            assert session.status == MCPSessionStatus.CONNECTED
+
+            with pytest.raises(MCPConnectionLostError, match='connection was lost'):
+                await asyncio.wait_for(session.invoke_mcp_tool('drop', {}), timeout=10)
+
+            async def reconnected() -> None:
+                while not (
+                    session.status == MCPSessionStatus.CONNECTED and session.session is not None and session.functions
+                ):
+                    await asyncio.sleep(0.02)
+
+            await asyncio.wait_for(reconnected(), timeout=10)
+            assert session._lifecycle_task is not None and not session._lifecycle_task.done()
+            assert [tool.name for tool in session.get_tools()] == ['echo']
+
+            result = await session.invoke_mcp_tool('health_check', {})
+            assert result[0].text == 'healthy'
+            assert probe.streamable_messages.count('initialize') >= 2
+        finally:
+            await session.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_remote_transport_non_ascii_header_is_a_config_error():
+    """LANG-877: a non-ASCII header (e.g. pasted placeholder text) is not retried as a URL problem."""
+    async with _transport_server(200) as (probe, url):
+        session = _session(url)
+        session.server_config['headers'] = {'Authorization': 'Bearer 在这里填写令牌'}
+        backoff = AsyncMock()
+        session._sleep_with_execution_fence = backoff  # type: ignore[method-assign]
+        try:
+            with pytest.raises(Exception):
+                await session.start()
+            assert session.status == MCPSessionStatus.ERROR
+            assert session.error_phase == MCPSessionErrorPhase.CONFIG_ERROR
+            assert 'non-ASCII' in (session.error_message or '')
+            assert backoff.await_count == 0
+            assert probe.streamable_posts == 0
         finally:
             await session.shutdown()

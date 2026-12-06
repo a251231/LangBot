@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import sessionmaker
 
-from langbot.pkg.agent.runner.run_ledger_store import RunLedgerStore, _epoch_to_datetime
+from langbot.pkg.agent.runner.run_ledger_store import INTERRUPTED_REASON, RunLedgerStore, _epoch_to_datetime
 from langbot.pkg.entity.persistence.agent_run import AgentRun
 from langbot.pkg.entity.persistence.base import Base
 from langbot.pkg.persistence.write_admission import enable_sqlite_write_queue
@@ -893,3 +893,138 @@ async def test_activation_uses_new_revision_only_for_new_run(store, db_engine, t
     revoked.variables['_pipeline_bound_skills'] = []
     with pytest.raises(ValueError, match='not authorized'):
         await loader._invoke_activate_skill({'skill_name': 'demo'}, revoked)
+
+
+async def _queued_run(store, run_id: str, queue_name: str | None = 'default') -> dict:
+    return await store.create_run(
+        run_id=run_id,
+        event_id=f'event-{run_id}',
+        binding_id='binding-1',
+        runner_id='runner-a',
+        status='queued',
+        queue_name=queue_name,
+    )
+
+
+async def test_claim_ownership_is_bound_to_the_claiming_runtime(store) -> None:
+    await _queued_run(store, 'run-runtime-bound')
+    claim = await store.claim_next_run(runtime_id='runtime-a', queue_name='default')
+    token = claim['claim_token']
+
+    assert (
+        await store.validate_active_claim(run_id='run-runtime-bound', runtime_id='runtime-b', claim_token=token)
+        is False
+    )
+    assert await store.renew_claim(run_id='run-runtime-bound', claim_token=token, runtime_id='runtime-b') is None
+    assert (
+        await store.release_claim(
+            run_id='run-runtime-bound',
+            claim_token=token,
+            runtime_id='runtime-b',
+            status='queued',
+        )
+        is None
+    )
+
+    current = await store.get_run('run-runtime-bound')
+    assert current['status'] == 'claimed'
+    assert current['claimed_by_runtime_id'] == 'runtime-a'
+    assert await store.renew_claim(run_id='run-runtime-bound', claim_token=token, runtime_id='runtime-a') is not None
+
+
+async def test_claim_without_queue_name_accepts_a_run_from_any_queue(store) -> None:
+    await _queued_run(store, 'run-any-queue', queue_name='background')
+
+    claim = await store.claim_next_run(runtime_id='runtime-a')
+
+    assert claim is not None
+    assert claim['run_id'] == 'run-any-queue'
+
+
+async def test_terminal_claim_release_records_finished_at(store) -> None:
+    await _queued_run(store, 'run-release-terminal')
+    claim = await store.claim_next_run(runtime_id='runtime-a', queue_name='default')
+    released = await store.release_claim(
+        run_id='run-release-terminal',
+        claim_token=claim['claim_token'],
+        runtime_id='runtime-a',
+        status='cancelled',
+    )
+    assert released['finished_at'] is not None
+
+    await _queued_run(store, 'run-release-active')
+    claim = await store.claim_next_run(runtime_id='runtime-a', queue_name='default')
+    released = await store.release_claim(
+        run_id='run-release-active',
+        claim_token=claim['claim_token'],
+        runtime_id='runtime-a',
+        status='queued',
+    )
+    assert released['finished_at'] is None
+
+
+@pytest.mark.parametrize(('offset_us', 'status'), [(-1, 'queued'), (0, 'failed'), (1, 'queued')])
+async def test_claim_validity_and_release_at_expiry(store, monkeypatch, offset_us, status) -> None:
+    started = datetime.datetime(2025, 1, 1, tzinfo=UTC)
+    now = started
+    monkeypatch.setattr('langbot.pkg.agent.runner.run_ledger_store._utc_now', lambda: now)
+    run_id = 'run-expiry'
+    await _queued_run(store, run_id)
+    claim = await store.claim_next_run(runtime_id='runtime-a', queue_name='default', lease_seconds=1)
+    now = started + datetime.timedelta(seconds=1, microseconds=offset_us)
+
+    active = await store.validate_active_claim(run_id=run_id, runtime_id='runtime-a', claim_token=claim['claim_token'])
+    assert active is (offset_us < 0)
+    released = await store.release_expired_claims(now=now, status=status)
+    current = await store.get_run(run_id)
+    if offset_us < 0:
+        assert released == []
+        assert current['status'] == 'claimed'
+        assert current['claimed_by_runtime_id'] == 'runtime-a'
+    else:
+        assert [item['run_id'] for item in released] == [run_id]
+        assert current['status'] == status
+        assert current['claimed_by_runtime_id'] is None
+        assert current['claim_lease_expires_at'] is None
+        assert current['finished_at'] == (int(now.timestamp()) if status == 'failed' else None)
+
+
+async def test_finalize_run_persists_cost_and_usage(store) -> None:
+    await store.create_run(
+        run_id='run-cost',
+        event_id='event-cost',
+        binding_id='binding-1',
+        runner_id='runner-a',
+    )
+
+    finalized = await store.finalize_run(
+        run_id='run-cost',
+        status='completed',
+        usage={'tokens': 12},
+        cost={'total': 0.25},
+    )
+
+    assert finalized['usage'] == {'tokens': 12}
+    assert finalized['cost'] == {'total': 0.25}
+
+
+async def test_host_reclaims_an_interrupted_run_with_its_real_outcome(store) -> None:
+    await store.create_run(
+        run_id='run-interrupted',
+        event_id='event-interrupted',
+        binding_id='binding-1',
+        runner_id='runner-a',
+    )
+    interrupted = await store.finalize_run(
+        run_id='run-interrupted',
+        status='failed',
+        status_reason=INTERRUPTED_REASON,
+    )
+    assert interrupted['status'] == 'failed'
+    assert interrupted['finished_at'] is not None
+
+    recovered = await store.finalize_run(run_id='run-interrupted', status='completed')
+
+    assert recovered['status'] == 'completed'
+    assert recovered['status_reason'] is None
+    assert recovered['finished_at'] is not None

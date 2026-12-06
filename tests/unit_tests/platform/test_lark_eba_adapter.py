@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import datetime
 import hashlib
 import json
 import pathlib
@@ -11,6 +12,7 @@ from uuid import uuid4
 
 import pytest
 import yaml
+from lark_oapi.api.im.v1 import Message
 
 from langbot.pkg.platform.adapters.lark.adapter import LarkAdapter
 from langbot.pkg.platform.adapters.lark.event_converter import LarkEventConverter
@@ -396,6 +398,32 @@ async def test_lark_get_message_fetches_uncached_message():
     assert event.chat_type == platform_entities.ChatType.GROUP
     assert isinstance(event.message_chain[1], platform_message.Plain)
     assert event.message_chain[1].text == 'remote'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('id_type', ['open_id', 'user_id', None])
+async def test_lark_fetched_message_preserves_sdk_mentions(id_type):
+    adapter = make_adapter()
+    item = Message(
+        {
+            'message_id': 'msg-remote',
+            'msg_type': 'text',
+            'create_time': 1_714_000_000_000,
+            'chat_id': 'chat-1',
+            'body': {'content': '{"text":"hello @_user_1"}'},
+            'mentions': [{'key': '@_user_1', 'id': 'ou_alice', 'id_type': id_type, 'name': 'Alice'}],
+        }
+    )
+    adapter.api_client.im.v1.message.aget = AsyncMock(return_value=DummyResponse(SimpleNamespace(items=[item])))
+
+    quote = await LarkEventConverter._fetch_quoted_message('msg-remote', adapter.api_client)
+    event = await adapter.get_message('group', 'chat-1', 'msg-remote')
+
+    for chain in (quote, event.message_chain):
+        mentions = [part for part in chain if isinstance(part, platform_message.At)]
+        assert len(mentions) == 1
+        assert mentions[0].target == 'ou_alice'
+        assert mentions[0].display == 'Alice'
 
 
 @pytest.mark.asyncio
@@ -1075,3 +1103,279 @@ async def test_lark_stream_card_creation_is_async_and_branded():
     )
     assert card['config']['streaming_mode'] is True
     assert card['body']['elements'][0]['element_id'] == 'streaming_txt'
+
+
+@pytest.mark.parametrize('thread_id', [None, 'omt_1'])
+@pytest.mark.parametrize('chat_type', ['group', 'p2p'])
+def test_each_topic_has_its_own_session(thread_id, chat_type):
+    """Core keys sessions with the legacy event, so both event forms must agree."""
+    from types import SimpleNamespace as NS
+
+    from langbot.pkg.platform.adapters.lark.adapter import LarkAdapter
+    from langbot_plugin.api.entities.builtin.platform import entities as platform_entities
+    from langbot_plugin.api.entities.builtin.platform import events as platform_events
+    from langbot_plugin.api.entities.builtin.platform import message as platform_message
+
+    group = chat_type == 'group'
+    event = platform_events.MessageReceivedEvent(
+        type='message.received',
+        adapter_name='lark-omni',
+        message_id='om_1',
+        message_chain=platform_message.MessageChain([platform_message.Plain(text='hi')]),
+        sender=platform_entities.User(id='ou_1'),
+        chat_type=platform_entities.ChatType.GROUP if group else platform_entities.ChatType.PRIVATE,
+        chat_id='oc_1' if group else 'ou_1',
+        group=platform_entities.UserGroup(id='oc_1', name='') if group else None,
+        timestamp=0,
+        source_platform_object=NS(event=NS(message=NS(thread_id=thread_id))),
+    )
+    expected = 'oc_1_omt_1' if group and thread_id else None
+    for form in (event, event.to_legacy_event()):
+        assert LarkAdapter.get_launcher_id(None, form) == expected
+
+
+def _plain_text(chain: platform_message.MessageChain) -> str:
+    return ''.join(component.text for component in chain if isinstance(component, platform_message.Plain))
+
+
+@pytest.mark.asyncio
+async def test_lark_post_keeps_paragraph_line_breaks():
+    content = {
+        'title': '',
+        'content': [
+            [{'tag': 'text', 'text': '请按步骤处理：'}],
+            [{'tag': 'text', 'text': '1. '}, {'tag': 'text', 'text': '第一步', 'style': ['bold']}],
+            [{'tag': 'text', 'text': '2. 第二步 '}, {'tag': 'at', 'user_id': '@_user_1', 'user_name': 'Alice'}],
+            [],
+            [{'tag': 'code_block', 'language': 'PYTHON', 'text': 'print(1)\nprint(2)'}],
+        ],
+    }
+    event = await LarkEventConverter.target2yiri(
+        lark_event('p2p', message_type='post', content=json.dumps(content, ensure_ascii=False)),
+        DummyAPIClient(),
+    )
+
+    chain = event.message_chain
+    assert _plain_text(chain) == '请按步骤处理：\n1. 第一步\n2. 第二步 \nprint(1)\nprint(2)'
+    mention = next(component for component in chain if isinstance(component, platform_message.At))
+    assert mention.target == 'user-mention'
+
+
+CARD_SEND_SCHEMA = {
+    'config': {'wide_screen_mode': True},
+    'header': {'title': {'tag': 'plain_text', 'content': '告警通知'}, 'template': 'red'},
+    'elements': [
+        {'tag': 'div', 'text': {'tag': 'lark_md', 'content': '**服务** api 响应超时'}},
+        {'tag': 'markdown', 'content': '影响范围：华东区'},
+        {'tag': 'hr'},
+        {
+            'tag': 'column_set',
+            'columns': [
+                {'tag': 'column', 'elements': [{'tag': 'div', 'text': {'tag': 'plain_text', 'content': '级别 P1'}}]},
+                {'tag': 'column', 'elements': [{'tag': 'markdown', 'content': '负责人 Bob'}]},
+            ],
+        },
+        {'tag': 'div', 'fields': [{'is_short': True, 'text': {'tag': 'lark_md', 'content': '时间 10:00'}}]},
+        {'tag': 'note', 'elements': [{'tag': 'plain_text', 'content': '来自监控系统'}]},
+        {'tag': 'action', 'actions': [{'tag': 'button', 'text': {'tag': 'plain_text', 'content': '确认'}}]},
+    ],
+}
+
+CARD_GET_SHAPE = {
+    'title': '告警通知',
+    'elements': [
+        [{'tag': 'text', 'text': '服务 api 响应超时'}],
+        [{'tag': 'text', 'text': '负责人 '}, {'tag': 'at', 'user_id': 'ou_bob', 'user_name': 'Bob'}],
+        [{'tag': 'img', 'image_key': 'img_v2_x'}],
+        [{'tag': 'button', 'text': '确认', 'type': 'primary'}],
+    ],
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('card', 'expected'),
+    [
+        (
+            CARD_SEND_SCHEMA,
+            '告警通知\n**服务** api 响应超时\n影响范围：华东区\n级别 P1\n负责人 Bob\n时间 10:00\n来自监控系统\n确认',
+        ),
+        (CARD_GET_SHAPE, '告警通知\n服务 api 响应超时\n负责人 @Bob\n确认'),
+        (
+            {'schema': '2.0', 'body': {'elements': [{'tag': 'markdown', 'content': 'v2 正文'}]}},
+            'v2 正文',
+        ),
+    ],
+    ids=['send-schema', 'message-get-shape', 'card-v2'],
+)
+async def test_lark_interactive_card_extracts_text(card, expected):
+    event = await LarkEventConverter.target2yiri(
+        lark_event('group', message_type='interactive', content=json.dumps(card, ensure_ascii=False)),
+        DummyAPIClient(),
+    )
+
+    assert _plain_text(event.message_chain) == expected
+
+
+@pytest.mark.asyncio
+async def test_lark_interactive_card_without_text_falls_back_to_json():
+    card = {'elements': [{'tag': 'hr'}]}
+    chain = await LarkMessageConverter.target2yiri(
+        lark_event(message_type='interactive', content=json.dumps(card)).event.message, DummyAPIClient()
+    )
+
+    assert _plain_text(chain) == json.dumps(card)
+
+
+@pytest.mark.asyncio
+async def test_lark_quoted_interactive_card_uses_message_get_shape():
+    client = DummyAPIClient()
+    quoted = SimpleNamespace(
+        message_id='card-msg',
+        msg_type='interactive',
+        create_time=1_714_000_000_000,
+        body=SimpleNamespace(content=json.dumps(CARD_GET_SHAPE, ensure_ascii=False)),
+        mentions=[],
+        chat_id='chat-1',
+    )
+    client.im.v1.message.aget = AsyncMock(return_value=DummyResponse(SimpleNamespace(items=[quoted])))
+    raw = lark_event('group', content='{"text":"总结一下这张卡片"}')
+    raw.event.message.parent_id = 'card-msg'
+
+    event = await LarkEventConverter.target2yiri(raw, client)
+
+    quote = next(component for component in event.message_chain if isinstance(component, platform_message.Quote))
+    assert _plain_text(quote.origin) == '告警通知\n服务 api 响应超时\n负责人 @Bob\n确认'
+
+
+@pytest.mark.asyncio
+async def test_lark_handle_message_event_downloads_once_and_strips_cached_media():
+    adapter = make_adapter()
+    adapter._get_bot_open_id = AsyncMock(return_value='bot-open-id')
+    legacy_calls: list[platform_events.Event] = []
+    eba_calls: list[platform_events.Event] = []
+
+    async def on_legacy(event, _adapter):
+        legacy_calls.append(event)
+
+    async def on_eba(event, _adapter):
+        eba_calls.append(event)
+
+    adapter.register_listener(platform_events.GroupMessage, on_legacy)
+    adapter.register_listener(platform_events.MessageReceivedEvent, on_eba)
+
+    quoted_image = platform_message.Image(
+        image_id='img-quoted',
+        url='file:///tmp/lark_img-quoted.jpg',
+        path='/tmp/lark_img-quoted.jpg',
+        base64='data:image/jpeg;base64,QUFB',
+    )
+    direct_image = platform_message.Image(
+        image_id='img-direct',
+        url='file:///tmp/lark_img-direct.jpg',
+        path='/tmp/lark_img-direct.jpg',
+        base64='data:image/jpeg;base64,QkJC',
+    )
+    built_event = platform_events.MessageReceivedEvent(
+        type='message.received',
+        adapter_name='lark-omni',
+        message_id='msg-media-1',
+        message_chain=platform_message.MessageChain(
+            [
+                platform_message.Source(id='msg-media-1', time=datetime.datetime.now()),
+                direct_image,
+                platform_message.Quote(
+                    id='msg-quoted',
+                    origin=platform_message.MessageChain([quoted_image]),
+                ),
+            ]
+        ),
+        sender=platform_entities.User(id='user-1', nickname='Alice'),
+        chat_type=platform_entities.ChatType.GROUP,
+        chat_id='chat-1',
+        group=platform_entities.UserGroup(id='chat-1', name='Team'),
+        timestamp=1_714_000_000.0,
+    )
+
+    with (
+        patch.object(LarkEventConverter, 'target2yiri', AsyncMock(return_value=built_event)) as mock_yiri,
+        patch.object(
+            LarkEventConverter, 'target2legacy', AsyncMock(side_effect=AssertionError('must not double-fetch'))
+        ),
+    ):
+        await adapter._handle_message_event(lark_event())
+
+    mock_yiri.assert_awaited_once()
+    assert len(legacy_calls) == 1
+    assert len(eba_calls) == 1
+
+    # Dispatched live events keep their inline base64 payloads intact.
+    dispatched_img = next(c for c in eba_calls[0].message_chain if isinstance(c, platform_message.Image))
+    dispatched_legacy_img = next(c for c in legacy_calls[0].message_chain if isinstance(c, platform_message.Image))
+    assert dispatched_img.base64 == 'data:image/jpeg;base64,QkJC'
+    assert dispatched_legacy_img.base64 == 'data:image/jpeg;base64,QkJC'
+
+    # Cached copy strips base64 recursively while preserving metadata.
+    cached = await adapter.get_message('group', 'chat-1', 'msg-media-1')
+    cached_img = next(c for c in cached.message_chain if isinstance(c, platform_message.Image))
+    cached_quote = next(c for c in cached.message_chain if isinstance(c, platform_message.Quote))
+    cached_quoted_img = next(c for c in cached_quote.origin if isinstance(c, platform_message.Image))
+    assert cached_img.base64 is None
+    assert cached_img.image_id == 'img-direct'
+    assert cached_img.path == '/tmp/lark_img-direct.jpg'
+    assert cached_quoted_img.base64 is None
+    assert cached_quoted_img.image_id == 'img-quoted'
+
+
+@pytest.mark.asyncio
+async def test_lark_message_cache_is_bounded_and_strips_remote_fetch():
+    adapter = make_adapter()
+    for idx in range(adapter._MAX_MESSAGE_CACHE_SIZE + 25):
+        evt = platform_events.MessageReceivedEvent(
+            type='message.received',
+            adapter_name='lark-omni',
+            message_id=f'msg-{idx}',
+            message_chain=platform_message.MessageChain([platform_message.Plain(text=f'm-{idx}')]),
+            sender=platform_entities.User(id='u-1'),
+            chat_type=platform_entities.ChatType.GROUP,
+            chat_id='chat-1',
+            group=platform_entities.UserGroup(id='chat-1', name='Team'),
+            timestamp=float(idx),
+        )
+        adapter._cache_event(evt)
+
+    assert len(adapter._message_cache) == adapter._MAX_MESSAGE_CACHE_SIZE
+    assert 'msg-0' not in adapter._message_cache
+    assert f'msg-{adapter._MAX_MESSAGE_CACHE_SIZE + 24}' in adapter._message_cache
+
+    remote_img_item = SimpleNamespace(
+        message_id='msg-remote-img',
+        msg_type='image',
+        create_time=1_714_000_000_000,
+        body=SimpleNamespace(content='{"image_key":"img-remote"}'),
+        mentions=[],
+        chat_id='chat-1',
+    )
+    adapter.api_client.im.v1.message.aget = AsyncMock(
+        return_value=DummyResponse(SimpleNamespace(items=[remote_img_item]))
+    )
+    with patch.object(
+        LarkMessageConverter,
+        '_download_resource',
+        AsyncMock(
+            return_value={
+                'url': 'file:///tmp/lark_img-remote.jpg',
+                'path': '/tmp/lark_img-remote.jpg',
+                'base64': 'data:image/jpeg;base64,Q0ND',
+                'size': 3,
+            }
+        ),
+    ):
+        fetched = await adapter.get_message('group', 'chat-1', 'msg-remote-img')
+
+    fetched_img = next(c for c in fetched.message_chain if isinstance(c, platform_message.Image))
+    assert fetched_img.base64 == 'data:image/jpeg;base64,Q0ND'
+    cached_remote = adapter._message_cache['msg-remote-img']
+    cached_remote_img = next(c for c in cached_remote.message_chain if isinstance(c, platform_message.Image))
+    assert cached_remote_img.base64 is None
+    assert len(adapter._message_cache) == adapter._MAX_MESSAGE_CACHE_SIZE

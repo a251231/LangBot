@@ -6,8 +6,8 @@ from pathlib import Path
 
 import unittest
 
-from tools.entrypoints.mock_llm import select_message, validate_scenarios
-from tools.regression.mixload_cases import (
+from tools.base.fake_llm import select_message, validate_scenarios
+from tools.capabilities.mixload_cases import (
     CASE_MODELS,
     CASE_WIRE_STREAMS,
     MEDIA_DATA_URL,
@@ -57,6 +57,26 @@ class MixloadCaseTests(unittest.TestCase):
 
     def test_mock_preserves_real_tool_feedback_and_backend_identity_docker(self):
         self._test_mock_preserves_real_tool_feedback_and_backend_identity('docker')
+
+    def test_box_workloads_are_recorded_and_keep_the_oracle(self):
+        scenarios = read('fixtures/mock_llm_scenarios.json')
+        for workload, marker in (
+            ('noop', 'printf %s LANGBOT_BOX_SENTINEL'),
+            ('cpu', 'hashlib.sha256'),
+            ('io', 'write_bytes'),
+            ('overlap', 'sleep 1'),
+        ):
+            with self.subTest(workload=workload):
+                configured = configure_mock_scenarios(
+                    scenarios,
+                    box_backend='host',
+                    box_workload=workload,
+                )
+                steps = configured['mock-smoke-box']['steps']
+                calls = [step['tool_calls'][0]['arguments']['command'] for step in steps[:-1]]
+                self.assertEqual(configured['mock-smoke-box']['box_workload'], workload)
+                self.assertIn('LANGBOT_BOX_SENTINEL', calls[0])
+                self.assertTrue(any(marker in call for call in calls))
 
     def _test_mock_preserves_real_tool_feedback_and_backend_identity(self, backend):
         scenarios = read('fixtures/mock_llm_scenarios.json')
@@ -207,7 +227,7 @@ class MixloadCaseTests(unittest.TestCase):
         self._test_memory_model_checks_tool_receipt_not_transcript(None)
 
     def _test_memory_model_checks_tool_receipt_not_transcript(self, contents):
-        from tools.regression.mixload_cases import memory_scenario
+        from tools.capabilities.mixload_cases import memory_scenario
 
         session = 'QA session memory qa-one'
         user = {'role': 'user', 'content': 'LB_GROUP=qa-one LB_TURN=1 LB_TOKEN=abc LB_PREVIOUS=none'}

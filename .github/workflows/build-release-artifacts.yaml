@@ -58,7 +58,7 @@ jobs:
           echo "tag=$release_tag" >> "$GITHUB_OUTPUT"
 
       - name: Stamp build revision
-        run: python3 scripts/stamp_build_revision.py
+        run: python3 scripts/build/stamp_build_revision.py
 
       - name: Setup Node
         uses: actions/setup-node@v4

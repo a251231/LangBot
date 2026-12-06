@@ -102,7 +102,12 @@ class MemoryInjector(EventListener):
                             if content.get("type") == "text" and content.get("text"):
                                 texts.append(f"[{i}] {content['text']}")
                     retrieved_episodes = [
-                        {"content": c["text"]}
+                        {
+                            "id": entry.get("id", ""),
+                            "content": c["text"],
+                            "raw_content": entry.get("metadata", {}).get("content", ""),
+                            "source_ref": entry.get("metadata", {}).get("source_ref", ""),
+                        }
                         for entry in entries
                         for c in entry.get("content", [])
                         if c.get("type") == "text" and c.get("text")
@@ -456,6 +461,10 @@ class MemoryInjector(EventListener):
                     self.plugin, candidate_config["model_uuid"], text,
                     store._now_timestamp(), sender_id, candidate_config["max_per_turn"],
                 )
+            except ValueError as exc:
+                # Invalid model output is expected occasionally; keep it to one line.
+                logger.warning("Memory candidate model extraction failed; no candidates written: %s", exc)
+                return
             except Exception:
                 logger.exception("Memory candidate model extraction failed; no candidates written")
                 return

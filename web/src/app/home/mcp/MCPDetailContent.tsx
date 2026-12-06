@@ -1,3 +1,4 @@
+import { useUnsavedChanges } from '@/app/home/components/assistant/unsaved-changes';
 import EntityLoadState from '@/components/EntityLoadState';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import ShareMCPDialog from '@/app/home/components/space-share/ShareMCPDialog';
@@ -24,12 +25,13 @@ import {
 } from '@/components/ui/dialog';
 import MCPForm from '@/app/home/mcp/components/mcp-form/MCPForm';
 import type { MCPFormHandle } from '@/app/home/mcp/components/mcp-form/MCPForm';
-import { httpClient, systemInfo } from '@/app/infra/http/HttpClient';
+import { httpClient } from '@/app/infra/http/HttpClient';
 import { useSidebarData } from '@/app/home/components/home-sidebar/SidebarDataContext';
 import { useTranslation } from 'react-i18next';
 import { KeyRound, Server, Share2, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { useCurrentWorkspace } from '@/app/infra/http';
+import { useWorkspaceQuotaStatus } from '@/app/home/components/workspace-quota/useWorkspaceQuotaStatus';
 
 type MCPRuntimeState = 'connected' | 'connecting' | 'error';
 type MCPConnectionState =
@@ -46,6 +48,7 @@ export default function MCPDetailContent({ id }: { id: string }) {
     currentWorkspace?.permissions.includes('runtime.operate') ?? false;
   const { refreshMCPServers, mcpServers, setDetailEntityName } =
     useSidebarData();
+  const { extensions: extensionQuota } = useWorkspaceQuotaStatus();
   const server = mcpServers.find((s) => s.id === id);
   const displayName = (server?.name ?? id).replace(/__/g, '/');
 
@@ -63,6 +66,7 @@ export default function MCPDetailContent({ id }: { id: string }) {
 
   // Track whether the form has unsaved changes
   const [formDirty, setFormDirty] = useState(false);
+  useUnsavedChanges(formDirty);
   // True when the form picked stdio mode but Box is disabled/unreachable —
   // saving would create a server that can never start, so block it.
   const [saveBlockedByBox, setSaveBlockedByBox] = useState(false);
@@ -193,15 +197,20 @@ export default function MCPDetailContent({ id }: { id: string }) {
 
   // Check extensions limit before creating
   async function checkExtensionsLimit(): Promise<boolean> {
-    const maxExtensions = systemInfo.limitation?.max_extensions ?? -1;
+    // Workspace-aware: Cloud plans carry their own limit, not the instance's.
+    const maxExtensions = extensionQuota.max;
     if (maxExtensions < 0) return true;
     try {
-      const [pluginsResp, mcpResp] = await Promise.all([
+      const [pluginsResp, mcpResp, skillsResp] = await Promise.all([
         httpClient.getPlugins(),
         httpClient.getMCPServers(),
+        httpClient.getSkills(),
       ]);
+      // Same count as the sidebar quota (useWorkspaceQuotaStatus).
       const total =
-        (pluginsResp.plugins?.length ?? 0) + (mcpResp.servers?.length ?? 0);
+        (pluginsResp.plugins?.length ?? 0) +
+        (mcpResp.servers?.length ?? 0) +
+        (skillsResp.skills?.length ?? 0);
       if (total >= maxExtensions) {
         toast.error(
           t('limitation.maxExtensionsReached', { max: maxExtensions }),

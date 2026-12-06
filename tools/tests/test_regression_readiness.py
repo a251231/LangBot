@@ -5,9 +5,9 @@ import unittest
 from unittest.mock import patch
 from urllib.response import addinfourl
 
-from tools.entrypoints.regression_ci import ready
-from tools.entrypoints.regression_job import Job
-from tools.regression.observations import read_endpoint_snapshot
+from tools.base.env import _core_plugin_runtime_connected, ready
+from tools.runners.job_engine import Job
+from tools.base.observations import read_endpoint_snapshot
 
 URL = 'http://localhost/healthz'
 
@@ -35,6 +35,20 @@ class ReadinessTests(unittest.TestCase):
                 ):
                     wait(URL)
                 self.assertEqual(request.call_count, len(responses))
+
+    def test_ready_predicate_waits_for_core_plugin_runtime_connection(self):
+        responses = [
+            response(b'{"code":0,"resources":{"runtimes":{"plugin_runtime_connected":false}}}'),
+            response(b'{"code":0,"resources":{"runtimes":{}}}'),
+            response(b'{"code":0,"resources":{"runtimes":{"plugin_runtime_connected":true}}}'),
+        ]
+        with (
+            patch('urllib.request.OpenerDirector.open', side_effect=responses) as request,
+            patch('time.sleep'),
+        ):
+            snapshot = ready(URL, [], predicate=_core_plugin_runtime_connected)
+        self.assertEqual(request.call_count, len(responses))
+        self.assertEqual(snapshot['body.resources.runtimes.plugin_runtime_connected'], 1.0)
 
     def test_generic_observation_accepts_plain_text(self):
         with patch('urllib.request.OpenerDirector.open', return_value=response(b'OK', content_type='text/plain')):

@@ -12,6 +12,11 @@ from langbot_plugin.api.definition.components.knowledge_engine.engine import (
 )
 from langbot_plugin.api.definition.components.page import Page, PageRequest
 from langbot_plugin.api.definition.components.parser.parser import Parser
+from langbot_plugin.api.definition.components.webhook import (
+    Webhook,
+    WebhookRequest,
+    WebhookResponse,
+)
 from langbot_plugin.api.definition.components.tool.tool import Tool
 from langbot_plugin.api.entities.builtin.rag.context import (
     RetrievalResponse,
@@ -31,6 +36,7 @@ from langbot_plugin.cli.run.handler import (
 )
 from langbot_plugin.entities.io.actions.enums import RuntimeToPluginAction
 from langbot_plugin.entities.io.context import ActionContext, InstallationBinding
+from langbot_plugin.runtime.io.connections.stdio import StdioConnection
 
 from tests.helpers.protocol import ProtocolConnection, ProtocolSession
 
@@ -87,6 +93,12 @@ class FakeComponentContainer:
             component_class=component_class,
         )
         self.component_instance = component_instance
+
+
+class FakeStdioConnection(ProtocolConnection, StdioConnection):
+    def __init__(self):
+        ProtocolConnection.__init__(self)
+        self.expecting_eof = False
 
 
 class FakePage(Page):
@@ -818,6 +830,27 @@ async def test_plugin_runtime_handler_shutdown_schedules_callback():
     assert response["data"] == {}
 
 
+async def test_plugin_runtime_handler_marks_stdio_shutdown_before_callback():
+    handler, _initialized = _handler()
+    connection = FakeStdioConnection()
+    handler.conn = connection
+    observed: list[bool] = []
+    called = asyncio.Event()
+
+    async def shutdown():
+        observed.append(connection.expecting_eof)
+        called.set()
+
+    handler.shutdown_callback = shutdown
+
+    async with ProtocolSession(handler) as session:
+        response = await session.request(RuntimeToPluginAction.SHUTDOWN.value)
+        await asyncio.wait_for(called.wait(), timeout=1)
+
+    assert response["data"] == {}
+    assert observed == [True]
+
+
 async def test_plugin_runtime_handler_coalesces_shutdown_callbacks():
     handler, _initialized = _handler()
     started = 0
@@ -927,3 +960,197 @@ async def test_event_listener_calls_carry_the_event_origin_only_while_handling(
     # Older Hosts never set the hint and must not receive an unknown field.
     assert seen == (["query-opaque-9"] if host_accepts_origin else [None])
     assert current_event_origin() is None
+
+
+class FakeWebhook(Webhook):
+    def __init__(self, result=None, error: Exception | None = None):
+        super().__init__()
+        self.requests: list[WebhookRequest] = []
+        self.result = result
+        self.error = error
+
+    async def handle(self, request):
+        self.requests.append(request)
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+
+async def test_plugin_runtime_handler_webhook_request_invokes_component():
+    import base64
+
+    handler, _initialized = _handler()
+    webhook = FakeWebhook(WebhookResponse.json({"ok": True}, status=202))
+    handler.plugin_container.components = [
+        FakeComponentContainer(Webhook.__kind__, "orders", webhook)
+    ]
+    request = WebhookRequest(
+        method="POST", path="/paid", headers={"x-sig": "1"}, body=b'{"id":7}'
+    )
+
+    async with ProtocolSession(handler) as session:
+        response = await session.request(
+            RuntimeToPluginAction.WEBHOOK_REQUEST.value,
+            {"webhook_name": "orders", "request": request.to_wire()},
+        )
+
+    wire = response["data"]["response"]
+    assert wire["status"] == 202
+    assert wire["headers"] == {"content-type": "application/json"}
+    assert base64.b64decode(wire["body_base64"]) == b'{"ok": true}'
+    assert webhook.requests[0].path == "/paid"
+    assert webhook.requests[0].json_body() == {"id": 7}
+
+
+async def test_plugin_runtime_handler_webhook_request_reports_failures():
+    handler, _initialized = _handler()
+    handler.plugin_container.components = [
+        FakeComponentContainer(Webhook.__kind__, "idle", NoneComponent()),
+        FakeComponentContainer(
+            Webhook.__kind__, "broken", FakeWebhook(error=RuntimeError("boom"))
+        ),
+        FakeComponentContainer(Page.__kind__, "orders", FakePage()),
+    ]
+
+    async with ProtocolSession(handler) as session:
+        uninitialized = await session.request(
+            RuntimeToPluginAction.WEBHOOK_REQUEST.value,
+            {"webhook_name": "idle", "request": {}},
+            seq_id=1,
+        )
+        broken = await session.request(
+            RuntimeToPluginAction.WEBHOOK_REQUEST.value,
+            {"webhook_name": "broken", "request": {}},
+            seq_id=2,
+        )
+        wrong_kind = await session.request(
+            RuntimeToPluginAction.WEBHOOK_REQUEST.value,
+            {"webhook_name": "orders", "request": {}},
+            seq_id=3,
+        )
+
+    assert uninitialized["data"] == {"error": "webhook_not_initialized"}
+    assert broken["data"] == {"error": "webhook_handler_failed"}
+    assert wrong_kind["data"] == {"error": "webhook_not_found"}
+
+
+def _dedicated_binding(installation_uuid="dedicated-1"):
+    return InstallationBinding(
+        instance_uuid="instance-1",
+        workspace_uuid="workspace-a",
+        placement_generation=2,
+        installation_uuid=installation_uuid,
+        runtime_revision=1,
+        artifact_digest="a" * 64,
+    )
+
+
+async def test_dedicated_initialize_reads_config_and_keeps_background_authority():
+    """LANG-877: a dedicated plugin's initialize() sees its config, and tasks it
+    starts keep Host authority after the action returns (one installation per
+    worker, nothing to isolate from)."""
+    from langbot_plugin.api.definition.plugin import BasePlugin
+
+    seen = {}
+    release = asyncio.Event()
+    done = asyncio.Event()
+
+    class Poller(BasePlugin):
+        async def initialize(self):
+            seen["initialize"] = self.get_config()
+            self.task = asyncio.create_task(self.loop())
+
+        async def loop(self):
+            await release.wait()
+            seen["background"] = self.get_config()
+            seen["binding"] = self.get_installation_binding()
+            try:
+                await self.plugin_runtime_handler.call_action(
+                    RuntimeToPluginAction.GET_PLUGIN_ICON, {}, timeout=0.05
+                )
+            except Exception as exc:  # noqa: BLE001 - only the authority check matters
+                seen["call"] = type(exc).__name__
+            done.set()
+
+    async def initialize(plugin_settings):
+        # Same steps as PluginRuntimeController._initialize_container.
+        container = handler.plugin_container
+        container.plugin_config = plugin_settings["plugin_config"]
+        plugin = Poller()
+        plugin.config = container.plugin_config
+        plugin.plugin_runtime_handler = handler
+        await plugin.initialize()
+
+    handler = PluginRuntimeHandler(ProtocolConnection(), initialize)
+    handler.plugin_container = FakePluginContainer()
+    handler.plugin_container.plugin_config = {}
+    binding = _dedicated_binding()
+    config = {"group_ids": "G", "bridge_token": "t"}
+
+    async with ProtocolSession(handler) as session:
+        response = await session.request(
+            RuntimeToPluginAction.INITIALIZE_PLUGIN.value,
+            {"plugin_settings": {"enabled": True, "plugin_config": config}},
+            action_context=binding,
+        )
+        assert response["code"] == 0
+        release.set()
+        await asyncio.wait_for(done.wait(), timeout=2)
+
+    assert seen["initialize"] == config
+    assert seen["background"] == config
+    assert seen["binding"] == binding
+    # The call reached the transport (no peer answers in this harness); it was
+    # not refused with "Plugin invocation has ended".
+    assert seen["call"] != "RuntimeError"
+
+
+async def test_dedicated_webhook_background_task_keeps_authority():
+    from langbot_plugin.api.proxies.invocation import invocation_capability
+
+    handler, _initialized = _handler()
+    binding = _dedicated_binding()
+    handler.bind_action_context(binding)
+    release = asyncio.Event()
+
+    async def detached():
+        await release.wait()
+        return invocation_capability(handler)
+
+    with handler.action_invocation_scope(
+        RuntimeToPluginAction.WEBHOOK_REQUEST.value,
+        binding,
+    ):
+        task = asyncio.create_task(detached())
+    release.set()
+    capability = await task
+    assert capability is not None and capability.binding == binding
+
+
+async def test_runner_invocation_inside_dedicated_worker_is_still_revoked():
+    from langbot_plugin.api.proxies.invocation import (
+        bind_invocation,
+        invocation_capability,
+    )
+
+    handler, _initialized = _handler()
+    binding = _dedicated_binding()
+    handler.bind_action_context(binding)
+    release = asyncio.Event()
+    outcomes = []
+
+    async def escaped():
+        await release.wait()
+        try:
+            invocation_capability(handler)
+        except RuntimeError as exc:
+            outcomes.append(str(exc))
+
+    with handler.action_invocation_scope(
+        RuntimeToPluginAction.GET_PLUGIN_ICON.value, binding
+    ):
+        with bind_invocation(handler, object(), config={}, binding=binding):
+            task = asyncio.create_task(escaped())
+    release.set()
+    await task
+    assert outcomes == ["Plugin invocation has ended"]

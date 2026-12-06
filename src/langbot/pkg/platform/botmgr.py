@@ -1,12 +1,18 @@
 from __future__ import annotations
 
+from .proactive import proactive_info
+from . import event_waiting
 from ..cloud.plan_policy import require_workspace_platform
 
-from ..i18n import language_scope
+from ..i18n import language_scope, t
+from ..command.permissions import builtin_settings, can_run, commands_bypass_group_rules
+from ..command.catalog import DESCRIPTIONS
+from ..telemetry.message_policy import observe
 from ..i18n.workspace import get_workspace_language
 
 import asyncio
 import contextlib
+import contextvars
 import dataclasses
 import functools
 import hashlib
@@ -41,12 +47,16 @@ from ..entity.persistence import workspace as persistence_workspace
 
 from ..api.http.context import ExecutionContext, PrincipalContext, PrincipalType, RequestContext
 from ..api.http.authz import WorkspaceRequiredError
+from ..api.http.service.bot_errors import bot_error_message
 from ..workspace.errors import WorkspaceInvariantError
 
 from .logger import EventLogger
+from ..plugin.message_received import message_received_event
+from ..message_policy import schema as policy_schema
 from ..utils import constants
 from .adapter_names import canonical_adapter_name
 from . import custom_events
+from .command_registration import PlatformCommandEvent, PlatformCommandRegistrar
 
 import langbot_plugin.api.entities.builtin.provider.session as provider_session
 import langbot_plugin.api.entities.events as plugin_events
@@ -61,6 +71,42 @@ from langbot_plugin.api.entities.builtin.runner.event import (
 )
 from langbot_plugin.api.entities.builtin.runner.input import AgentInput
 from langbot_plugin.api.entities.builtin.runner.delivery import DeliveryContext
+
+
+# Route filter operators, as evaluated by ``RuntimeBot._match_event_filter``.
+ROUTE_FILTER_OPERATORS = ('eq', 'neq', 'contains', 'not_contains', 'starts_with', 'regex')
+# Fields ``RuntimeBot._augment_event_data`` adds for route filters, keyed to the
+# event field they are computed from.
+ROUTE_VIRTUAL_FIELDS = {
+    'message_text': 'message_chain',
+    'message_element_types': 'message_chain',
+    'is_at_bot': 'message_chain',
+    'chat_type': 'group',
+}
+
+
+def _eba_event_models() -> dict[str, type]:
+    """Standard event type -> SDK event model, for every loaded EBA event.
+
+    Not cached: adapter-specific events register when their adapter module loads.
+    """
+    models: dict[str, type] = {}
+    pending = list(platform_events.EBAEvent.__subclasses__())
+    while pending:
+        model = pending.pop()
+        pending.extend(model.__subclasses__())
+        field = model.model_fields.get('type')
+        default = getattr(field, 'default', None)
+        if isinstance(default, str) and default:
+            models.setdefault(default, model)
+    return models
+
+
+# Set while a command admitted without the group respond rules is handled, so
+# every route trace it records says why a group message was answered without @.
+_GROUP_RULES_BYPASSED_BY_COMMAND: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    'group_rules_bypassed_by_command', default=False
+)
 
 
 class RuntimeBot:
@@ -116,10 +162,12 @@ class RuntimeBot:
         self.adapter = adapter
         self.task_wrapper = None
         self.task_context = taskmgr.TaskContext()
-        self.task_wrapper = None
         self.logger = logger
         self._shutdown_lock = asyncio.Lock()
+        self._shutdown_started = False
         self._shutdown_complete = False
+        self._waiting_events: set[asyncio.Task] = set()
+        self._platform_command_sync_lock = asyncio.Lock()
 
     async def assert_execution_active(self) -> None:
         """Fail closed when this long-lived adapter belongs to a stale placement."""
@@ -257,6 +305,51 @@ class RuntimeBot:
         return event_data
 
     @classmethod
+    def route_filter_fields(cls, event_pattern: str) -> list[str] | None:
+        """Top-level fields a route filter can test for events matching ``event_pattern``.
+
+        The single source of truth for route filter fields: the SDK event model
+        fields plus the virtual fields added by ``_augment_event_data``. A pattern
+        such as ``*`` or ``group.*`` gets the union of the events it matches.
+        None means no standard event matches, so nothing can be checked.
+        """
+        fields: set[str] = set()
+        matched = False
+        for event_type, model in _eba_event_models().items():
+            if not cls._match_event_pattern(event_type, str(event_pattern or '')):
+                continue
+            matched = True
+            own = set(model.model_fields) - {'source_platform_object'}
+            fields |= own
+            fields |= {name for name, source in ROUTE_VIRTUAL_FIELDS.items() if source in own}
+        return sorted(fields) if matched else None
+
+    @classmethod
+    def unknown_filter_fields(cls, binding: dict[str, typing.Any], event_type: str | None = None) -> list[str]:
+        """Filter fields of ``binding`` that no matching event has; dotted paths are checked by their first part."""
+        available = cls.route_filter_fields(event_type or binding.get('event_pattern') or '')
+        filters = binding.get('filters')
+        if available is None or not isinstance(filters, list):
+            return []
+        unknown: list[str] = []
+        for event_filter in filters:
+            if not isinstance(event_filter, dict):
+                continue
+            field = str(event_filter.get('field') or event_filter.get('path') or '').strip()
+            head = field.split('.', 1)[0]
+            if head and head not in available and head not in unknown:
+                unknown.append(head)
+        return unknown
+
+    @classmethod
+    def describe_unknown_filter_fields(cls, unknown: list[str], event_pattern: str) -> str:
+        available = cls.route_filter_fields(event_pattern) or []
+        return (
+            f'Unknown route filter field(s) {", ".join(unknown)} for {event_pattern}. '
+            f'Available fields: {", ".join(available)}'
+        )
+
+    @classmethod
     def _match_event_filters(
         cls,
         event: platform_events.EBAEvent,
@@ -297,8 +390,14 @@ class RuntimeBot:
         event: platform_events.EBAEvent,
         event_type: str,
         bot_account_id: str | None = None,
+        *,
+        strict_fields: bool = False,
     ) -> tuple[dict[str, typing.Any] | None, list[dict[str, typing.Any]]]:
-        """Evaluate Bot event bindings with the same precedence used at runtime."""
+        """Evaluate Bot event bindings with the same precedence used at runtime.
+
+        ``strict_fields`` (route previews) fails a binding whose filters name a
+        field the event cannot have, instead of evaluating it against a missing value.
+        """
         matched: list[tuple[int, int, dict[str, typing.Any], dict[str, typing.Any]]] = []
         diagnostic_steps: list[dict[str, typing.Any]] = []
 
@@ -336,6 +435,14 @@ class RuntimeBot:
             if binding.get('target_type') == 'pipeline' and not cls._is_message_event_type(event_type):
                 step['failure_code'] = 'processor_incompatible'
                 step['reason'] = 'Pipeline targets only support message.received'
+                diagnostic_steps.append(step)
+                continue
+
+            unknown = cls.unknown_filter_fields(binding, event_type) if strict_fields else []
+            if unknown:
+                step['failure_code'] = 'unknown_filter_field'
+                step['reason'] = cls.describe_unknown_filter_fields(unknown, event_type)
+                step['unknown_fields'] = unknown
                 diagnostic_steps.append(step)
                 continue
 
@@ -397,6 +504,10 @@ class RuntimeBot:
         binding = binding or {}
         kind = str(target_type or binding.get('target_type') or '').strip()
         target = str(target_uuid or binding.get('target_uuid') or '').strip()
+        if kind == 'plugin_command':
+            return 'plugin_command'
+        if kind == 'builtin_command' and target in DESCRIPTIONS:
+            return f'builtin:{target}'
         if not kind or not target:
             return ''
         return f'{kind}:{target}'[:160]
@@ -416,6 +527,7 @@ class RuntimeBot:
         run_id: str | None = None,
         node: str | None = None,
         error: str = '',
+        details: dict | None = None,
     ) -> dict[str, typing.Any]:
         """Record structured event routing state while preserving the human log.
 
@@ -436,7 +548,35 @@ class RuntimeBot:
             'failure_code': failure_code,
             'reason': reason or text,
             'run_id': run_id,
+            **(details or {}),
         }
+        if _GROUP_RULES_BYPASSED_BY_COMMAND.get():
+            metadata.setdefault('group_rules', 'bypassed_by_command')
+        if metadata.get('policy_item'):
+            observe(
+                self.ap,
+                self.execution_context,
+                'policy.drop',
+                item=metadata['policy_item'],
+                layer=metadata['policy_layer'],
+            )
+        if metadata.get('hook'):
+            observe(self.ap, self.execution_context, 'hook.intercept', event=metadata['hook'])
+        if (
+            metadata.get('policy_item')
+            or metadata.get('hook')
+            or metadata['target_type'] in {'builtin_command', 'plugin_command'}
+        ):
+            from langbot_plugin.utils.log import trace_id
+            import logging
+
+            metadata['trace'] = trace_id.get()
+            logging.getLogger(__name__).info(
+                '%s %s: %s',
+                metadata['target_type'],
+                status,
+                text if metadata.get('policy_item') else metadata['target_uuid'],
+            )
         log_method = getattr(self.logger, level, self.logger.info)
         await log_method(text, metadata=metadata)
         if status in {'delivered', 'failed'}:
@@ -459,7 +599,7 @@ class RuntimeBot:
                     family='event_route',
                     operation=event_type,
                     adapter=type(getattr(self, 'adapter', None)).__name__,
-                    mode=target_type if target_type in {'pipeline', 'agent', 'event_processor'} else 'none',
+                    mode=target_type if target_type in {'pipeline', 'agent', 'event_processor', 'workflow'} else 'none',
                     outcome={'delivered': 'success', 'failed': 'failed'}.get(status, 'skipped'),
                     error=detail,
                     node=route_node,
@@ -557,7 +697,7 @@ class RuntimeBot:
             'adapter': getattr(self.bot_entity, 'adapter', None) or adapter.__class__.__name__,
             'bot_uuid': self.bot_entity.uuid,
         }
-        await self.logger.info(
+        await self.logger.debug(
             f'Platform adapter received {event_type}',
             metadata=metadata,
         )
@@ -974,13 +1114,20 @@ class RuntimeBot:
                 if await store.get_event(execution_id):
                     return
                 await self._persist_monitoring_ingress(event, adapter, execution_id)
-        with ingress(
-            getattr(self, 'ap', None),
-            'completed',
-            getattr(self, 'execution_context', None),
-            execution_id,
-            require_route=True,
-        ) as binding:
+        from langbot_plugin.utils.log import log_scope, trace_id
+
+        object.__setattr__(event, '_policy_ingress_id', execution_id)
+        with (
+            log_scope(workspace=self.execution_context.workspace_uuid),
+            ingress(
+                getattr(self, 'ap', None),
+                'completed',
+                getattr(self, 'execution_context', None),
+                execution_id,
+                require_route=True,
+            ) as binding,
+        ):
+            object.__setattr__(event, '_message_log_trace', trace_id.get())
             if binding.created:
                 # The platform is known at ingress, whatever the route does next.
                 binding.state.adapter = adapter.__class__.__name__
@@ -1052,6 +1199,514 @@ class RuntimeBot:
         except Exception as exc:
             await self.logger.warning(f'Failed to persist monitoring ingress: {exc}')
 
+    @staticmethod
+    def _command_text_from_event(event: platform_events.MessageReceivedEvent) -> str:
+        """Plain text of a message; mentions such as ``@bot /draw`` must not hide the prefix."""
+        return ''.join(
+            component.text for component in event.message_chain if isinstance(component, platform_message.Plain)
+        ).strip()
+
+    async def _resolve_command_processors(self, processors: list) -> list[tuple[str, dict]]:
+        """Resolve enabled command processor bindings to (plugin_id, agent) in priority order."""
+        from ..command import processor as command_processor
+
+        resolved: list[tuple[str, dict]] = []
+        for item in processors:
+            if not isinstance(item, dict) or not item.get('enabled', True):
+                continue
+            processor_uuid = item.get('processor_uuid')
+            if not processor_uuid:
+                if item.get('plugin_id'):
+                    resolved.append((item['plugin_id'], {}))
+                continue
+            agent = await self.ap.agent_service.get_agent(self.execution_context, processor_uuid)
+            if not agent or agent.get('kind') != command_processor.COMMAND_PROCESSOR_KIND:
+                continue
+            plugin_id = command_processor.plugin_id_from_component_ref(agent.get('component_ref'))
+            if plugin_id is not None:
+                resolved.append((plugin_id, agent))
+        return resolved
+
+    async def _match_plugin_command(
+        self,
+        event: platform_events.EBAEvent,
+    ) -> tuple[str, str, str, str, dict, str] | None:
+        """Match an incoming message against the bot's command processors.
+
+        Returns (plugin_id, command_name, command_text, full_command_text, command_config,
+        processor_uuid) if a registered command name matches, else None.
+        """
+        from ..command import processor as command_processor
+
+        if not isinstance(event, platform_events.MessageReceivedEvent):
+            return None
+
+        command_settings = getattr(self.bot_entity, 'command_settings', None) or {}
+        if not isinstance(command_settings, dict) or not command_settings.get('enabled', True):
+            return None
+
+        prefixes = command_settings.get('prefixes', ['/'])
+        if not isinstance(prefixes, list) or not prefixes:
+            prefixes = ['/']
+
+        processors = command_settings.get('processors', [])
+        if not isinstance(processors, list):
+            return None
+
+        full_command_text = self._command_text_from_event(event)
+        if not full_command_text:
+            return None
+
+        # Longest prefix match
+        matched_prefix = None
+        for prefix in sorted(prefixes, key=len, reverse=True):
+            if isinstance(prefix, str) and prefix and full_command_text.startswith(prefix):
+                matched_prefix = prefix
+                break
+
+        if isinstance(event, PlatformCommandEvent):
+            command_text = f'{event.command_name} {event.command_args}'.strip()
+        elif matched_prefix is None:
+            return None
+        else:
+            command_text = full_command_text[len(matched_prefix) :].strip()
+        if not command_text:
+            return None
+
+        command_name = command_text.split()[0]
+        canonical = 'new' if command_name == 'reset' else command_name
+        if canonical in DESCRIPTIONS and builtin_settings(command_settings, canonical)['enabled']:
+            return '', canonical, command_text, full_command_text, {}, ''
+
+        for plugin_id, agent, manifest in await self._effective_plugin_commands(event, processors):
+            if command_name == command_processor.command_name(manifest):
+                return (
+                    plugin_id,
+                    command_name,
+                    command_text,
+                    full_command_text,
+                    command_processor.instance_command_config(agent, command_name),
+                    str(agent.get('uuid') or ''),
+                )
+        return None
+
+    async def _effective_plugin_commands(self, event, processors):
+        from ..command import processor as command_processor
+
+        plugin_connector = getattr(self.ap, 'plugin_connector', None)
+        if plugin_connector is None:
+            return []
+
+        resolved = await self._resolve_command_processors(processors)
+        query = getattr(event, '_entry_query', None)
+        allowed = getattr(query, '_listener_plugins', None)
+        if allowed is not None:
+            resolved = [(name, instance) for name, instance in resolved if name in allowed]
+        if not resolved and query is None:
+            return []
+
+        try:
+            available_commands = await plugin_connector.list_commands(
+                allowed if query is not None else [name for name, _ in resolved]
+            )
+        except Exception as exc:
+            await self.logger.warning(f'Failed to list plugin commands: {exc}')
+            return []
+
+        commands_by_plugin = {}
+        for cmd in available_commands:
+            owner = str(getattr(cmd, 'owner', '') or '').strip()
+            name = command_processor.command_name(cmd)
+            if owner and name:
+                commands_by_plugin.setdefault(owner, {})[name] = cmd
+
+        # Registered names only, in binding priority order.
+        if query is not None:
+            configured = {name for name, _ in resolved}
+            for item in processors:
+                if not item.get('enabled', True):
+                    disabled = await self._resolve_command_processors([{**item, 'enabled': True}])
+                    configured.update(name for name, _ in disabled)
+            resolved.extend(
+                (name, {})
+                for name in (allowed if allowed is not None else commands_by_plugin)
+                if name not in configured
+            )
+            if allowed is not None:
+                # Duplicate command names resolve in the order plugins are enabled on the bot,
+                # the same order lifecycle hooks are dispatched in.
+                position = {name: index for index, name in enumerate(allowed)}
+                resolved.sort(key=lambda item: position.get(item[0], len(position)))
+        return [(owner, agent, cmd) for owner, agent in resolved for cmd in commands_by_plugin.get(owner, {}).values()]
+
+    def _commands_skip_group_rules(self) -> bool:
+        """Whether a matched command on this bot is admitted without the group respond rules."""
+        return commands_bypass_group_rules(getattr(self.bot_entity, 'command_settings', None))
+
+    @contextlib.asynccontextmanager
+    async def _admit_command(self, query, text):
+        """Apply the message policy to a matched system, plugin or workflow command.
+
+        Shared by every command path so the group respond rules switch is
+        decided in one place; ``bot.routes.preview`` uses the same switch.
+        """
+        runtime = getattr(query, '_message_policy', None)
+        if runtime is None:
+            yield None
+            return
+        async with runtime.admit(query, text, skip_group_rules=self._commands_skip_group_rules()) as item:
+            token = _GROUP_RULES_BYPASSED_BY_COMMAND.set(
+                not item and bool(getattr(query, '_group_rules_bypassed', False))
+            )
+            try:
+                yield item
+            finally:
+                _GROUP_RULES_BYPASSED_BY_COMMAND.reset(token)
+
+    async def _try_handle_plugin_command(
+        self,
+        event: platform_events.EBAEvent,
+        adapter: abstract_platform_adapter.AbstractMessagePlatformAdapter,
+        execution_id: str | None = None,
+        node: str = '',
+    ) -> bool | dict:
+        """Match a plugin command, returning its trace if policy blocked delivery."""
+        matched = await self._match_plugin_command(event)
+        if matched is None:
+            return await self._try_handle_workflow_command(event, adapter, node)
+        from ..telemetry import trace as trace_mod
+
+        trace_mod.admit()
+        plugin_id, cmd_name, cmd_text, full_cmd_text, cmd_config, processor_uuid = matched
+        query = getattr(event, '_entry_query', None)
+        runtime = getattr(query, '_message_policy', None)
+        settings = getattr(self.bot_entity, 'command_settings', None) or {}
+        permission = (
+            settings.get('plugin_permissions', {}).get(f'{plugin_id}/{cmd_name}', 'everyone')
+            if plugin_id
+            else builtin_settings(settings, cmd_name)['permission']
+        )
+        is_admin = await self.ap.cmd_mgr.is_admin(
+            self.execution_context.workspace_uuid, self.bot_entity.uuid, 'person', event.sender.id, event.sender.id
+        )
+        allowed = can_run(permission, is_admin)
+        denied_reply = settings.get('denied_reply', 'silent')
+        kind = 'processor' if processor_uuid else 'plugin' if plugin_id else 'builtin'
+        dims = {'kind': kind, 'name': 'plugin' if plugin_id else cmd_name}
+        if not allowed:
+            observe(self.ap, self.execution_context, 'command.run', outcome='denied', **dims)
+            denial = await self._record_event_route_trace(
+                event_type=event.type,
+                binding=getattr(event, '_selected_route', None),
+                status='denied',
+                target_type='plugin_command' if plugin_id else 'builtin_command',
+                target_uuid=f'{plugin_id}/{cmd_name}' if plugin_id else cmd_name,
+                failure_code='command_permission_denied',
+                text=f'Command {cmd_name} denied ({denied_reply})',
+                details={'denied_reply': denied_reply, 'command_kind': 'plugin' if plugin_id else 'builtin'},
+            )
+            object.__setattr__(event, '_command_denial', denial)
+            if denied_reply == 'silent':
+                return True
+        async with self._admit_command(query, cmd_text) as item:
+            if item:
+                binding = dict(
+                    getattr(event, '_selected_route', None) or {},
+                    target_type='plugin_command',
+                    target_uuid=f'{plugin_id}/{cmd_name}',
+                )
+                return await self._record_policy_drop(event, binding, item)
+            if not allowed:
+                chain = platform_message.MessageChain([platform_message.Plain(text=t('Permission denied'))])
+                if runtime is not None:
+                    await runtime.send_command_reply(query, chain)
+                else:
+                    await adapter.reply_message(
+                        message_source=event.to_legacy_event(), message=chain, quote_origin=False
+                    )
+                return True
+            try:
+                result = await self._execute_matched_plugin_command(
+                    event=event,
+                    adapter=adapter,
+                    plugin_id=plugin_id,
+                    command_name=cmd_name,
+                    command_text=cmd_text,
+                    full_command_text=full_cmd_text,
+                    is_admin=is_admin,
+                    command_config=cmd_config,
+                    processor_uuid=processor_uuid,
+                    execution_id=execution_id,
+                    node=node,
+                )
+            except Exception:
+                observe(self.ap, self.execution_context, 'command.run', outcome='failed', **dims)
+                raise
+            outcome = 'ok'
+            if isinstance(result, dict):
+                if result.get('hook'):
+                    outcome = 'intercepted'
+                elif result.get('status') == 'failed':
+                    outcome = 'failed'
+            observe(self.ap, self.execution_context, 'command.run', outcome=outcome, **dims)
+        return result if isinstance(result, dict) else True
+
+    async def _execute_matched_plugin_command(
+        self,
+        event: platform_events.MessageReceivedEvent,
+        adapter: abstract_platform_adapter.AbstractMessagePlatformAdapter,
+        plugin_id: str,
+        command_name: str,
+        command_text: str,
+        full_command_text: str,
+        is_admin: bool,
+        execution_id: str | None = None,
+        node: str = '',
+        command_config: dict | None = None,
+        processor_uuid: str = '',
+    ) -> dict | None:
+        """Execute a matched command and return its terminal routing result."""
+        legacy_event = event.to_legacy_event() if hasattr(event, 'to_legacy_event') else event
+        is_group_message = (
+            isinstance(legacy_event, platform_events.GroupMessage)
+            or getattr(event, 'chat_type', None) == 'group'
+            or getattr(event, 'group', None) is not None
+        )
+        launcher_type = (
+            provider_session.LauncherTypes.GROUP if is_group_message else provider_session.LauncherTypes.PERSON
+        )
+        launcher_id = (
+            legacy_event.group.id
+            if is_group_message
+            else (getattr(legacy_event, 'sender', None) and legacy_event.sender.id) or getattr(event, 'chat_id', '')
+        )
+        sender_id = getattr(legacy_event, 'sender', None) and legacy_event.sender.id or launcher_id
+
+        if hasattr(adapter, 'get_launcher_id'):
+            custom_launcher_id = adapter.get_launcher_id(legacy_event)
+            if custom_launcher_id:
+                launcher_id = custom_launcher_id
+
+        sess_mgr = getattr(self.ap, 'sess_mgr', None)
+        if sess_mgr and hasattr(sess_mgr, 'get_session_by_launcher'):
+            session = await sess_mgr.get_session_by_launcher(
+                self.execution_context,
+                self.bot_entity.uuid,
+                launcher_type,
+                launcher_id,
+                sender_id,
+            )
+        else:
+            session = None
+
+        query = getattr(event, '_entry_query', None)
+        query_id = query.query_id if query is not None else int(time.time() * 1000)
+        query_uuid = query.query_uuid if query is not None else str(uuid.uuid4())
+        cmd_ctx = await self.ap.cmd_mgr.build_context(
+            command_text=command_text,
+            full_command_text=full_command_text,
+            session=session,
+            instance_uuid=self.execution_context.instance_uuid,
+            workspace_uuid=self.execution_context.workspace_uuid,
+            placement_generation=self.execution_context.placement_generation,
+            query_id=str(query_id),
+            query_uuid=query_uuid,
+            bot_uuid=self.bot_entity.uuid,
+            launcher_type=launcher_type.value,
+            launcher_id=launcher_id,
+            sender_id=sender_id,
+            config=command_config,
+            is_admin=is_admin,
+        )
+
+        if query is not None:
+            hook = plugin_events.GroupCommandSent if is_group_message else plugin_events.PersonCommandSent
+            ctx = await self.ap.plugin_connector.emit_event(
+                hook(
+                    query=query,
+                    launcher_type=launcher_type.value,
+                    launcher_id=launcher_id,
+                    sender_id=sender_id,
+                    command=command_name,
+                    params=command_text.split()[1:],
+                    text_message=full_command_text,
+                    is_admin=is_admin,
+                ),
+                query._listener_plugins,
+            )
+            if ctx.is_prevented_default():
+                from ..pipeline import monitoring_helper
+
+                monitoring_helper.mark_plugin_handled(query, ctx)
+                owner = monitoring_helper.get_handled_by(query)
+                if ctx.event.reply_message_chain is not None:
+                    await query._message_policy.send_command_reply(query, ctx.event.reply_message_chain)
+                return await self._record_event_route_trace(
+                    event_type=event.type,
+                    binding=getattr(event, '_selected_route', None),
+                    status='delivered',
+                    target_type='plugin',
+                    target_uuid=owner,
+                    text=f'{hook.__name__} handled by {owner}',
+                    details={'hook': 'CommandSent'},
+                )
+        if not plugin_id:
+            from ..command.builtin import execute_builtin
+
+            try:
+                text = await execute_builtin(self, event, adapter, command_name, command_text, query, session, is_admin)
+                chain = platform_message.MessageChain([platform_message.Plain(text=text)])
+                if query is not None:
+                    await query._message_policy.send_command_reply(query, chain)
+                else:
+                    await adapter.reply_message(message_source=legacy_event, message=chain, quote_origin=False)
+            except Exception:
+                status = 'failed'
+            else:
+                status = 'delivered'
+            return await self._record_event_route_trace(
+                event_type=event.type,
+                binding=getattr(event, '_selected_route', None),
+                status=status,
+                target_type='builtin_command',
+                target_uuid=command_name,
+                text=f'Builtin command {command_name}: {status}',
+                details={'route_ref': f'builtin:{command_name}'},
+                failure_code='command_execution_failed' if status == 'failed' else None,
+            )
+
+        event_type = getattr(event, 'type', None) or 'message.received'
+        binding = {
+            'id': (getattr(event, '_selected_route', None) or {}).get('id'),
+            'target_type': 'plugin_command',
+            'target_uuid': f'{plugin_id}/{command_name}',
+            'event_pattern': event_type,
+        }
+
+        from ..telemetry import trace as trace_mod
+
+        trace_mod.admit()
+        await self._record_event_route_trace(
+            event_type=event_type,
+            status='matched',
+            binding=binding,
+            target_type='plugin_command',
+            target_uuid=f'{plugin_id}/{command_name}',
+            text=f'Event {event_type} matched plugin command {command_name} from plugin {plugin_id}',
+        )
+
+        from ..command.runs import CommandRunRecorder
+
+        run_recorder = CommandRunRecorder(self.ap, self.execution_context.workspace_uuid)
+        if processor_uuid:
+            await run_recorder.start(
+                processor_uuid=processor_uuid,
+                plugin_id=plugin_id,
+                command_name=command_name,
+                full_command_text=full_command_text,
+                bot_uuid=self.bot_entity.uuid,
+                conversation_id=f'{launcher_type.value}_{launcher_id}',
+                source='platform',
+                launcher={'type': launcher_type.value, 'id': str(launcher_id), 'sender_id': str(sender_id)},
+            )
+        command_error: str | None = None
+
+        try:
+            with trace_mod.scope(route_ref='plugin_command'):
+                async for ret in self.ap.cmd_mgr.execute_command(cmd_ctx, bound_plugins=[plugin_id]):
+                    await run_recorder.output(ret)
+                    if ret.error is not None:
+                        command_error = str(ret.error)
+                    components: list[platform_message.MessageComponent] = []
+                    if ret.error is not None:
+                        components.append(platform_message.Plain(text=str(ret.error)))
+                        await self.logger.debug(f'Command({query_id}) error: {ret.error}')
+                    else:
+                        if ret.text is not None:
+                            components.append(platform_message.Plain(text=ret.text))
+                        if ret.image_url is not None:
+                            components.append(platform_message.Image(url=ret.image_url))
+                        if ret.image_base64 is not None:
+                            components.append(platform_message.Image(base64=ret.image_base64))
+                        if ret.file_url is not None:
+                            components.append(platform_message.File(url=ret.file_url, name=ret.file_name or ''))
+
+                    if components:
+                        chain = platform_message.MessageChain(components)
+                        if query is None:
+                            await adapter.reply_message(message_source=legacy_event, message=chain, quote_origin=False)
+                        else:
+                            await query._message_policy.send_command_reply(query, chain)
+        except Exception as exc:
+            await self._record_event_route_trace(
+                event_type=event_type,
+                status='failed',
+                level='error',
+                binding=binding,
+                target_type='plugin_command',
+                target_uuid=f'{plugin_id}/{command_name}',
+                failure_code='command_execution_failed',
+                reason=str(exc),
+                run_id=run_recorder.run_id,
+                text=f'Plugin command {plugin_id}/{command_name} failed: {exc}',
+            )
+            await run_recorder.finish(error=str(exc))
+            raise
+
+        await run_recorder.finish(error=command_error)
+
+        return await self._record_event_route_trace(
+            event_type=event_type,
+            status='failed' if command_error else 'delivered',
+            binding=binding,
+            target_type='plugin_command',
+            target_uuid=f'{plugin_id}/{command_name}',
+            text=f'Plugin command {plugin_id}/{command_name}: {"failed" if command_error else "delivered"}',
+            run_id=run_recorder.run_id,
+        )
+
+    async def _begin_message(self, event, adapter):
+        route = self._resolve_eba_event_binding(event, event.type)
+        object.__setattr__(event, '_selected_route', route)
+        legacy = event.to_legacy_event()
+        group = isinstance(legacy, platform_events.GroupMessage)
+        launcher_id = (adapter.get_launcher_id(legacy) if hasattr(adapter, 'get_launcher_id') else None) or (
+            legacy.group.id if group else legacy.sender.id
+        )
+        query = await self.ap.query_pool.add_query(
+            bot_uuid=self.bot_entity.uuid,
+            launcher_type=provider_session.LauncherTypes.GROUP if group else provider_session.LauncherTypes.PERSON,
+            launcher_id=launcher_id,
+            sender_id=legacy.sender.id,
+            message_event=legacy,
+            message_chain=event.message_chain,
+            adapter=adapter,
+            execution_context=self.execution_context,
+            enqueue=False,
+            pipeline_uuid=route.get('target_uuid') if route and route.get('target_type') == 'pipeline' else None,
+            route_id=route.get('id') if route else None,
+        )
+        try:
+            object.__setattr__(event, '_entry_query', query)
+            object.__setattr__(query, '_message_log_trace', getattr(event, '_message_log_trace', None))
+            object.__setattr__(query, '_policy_ingress_id', getattr(event, '_policy_ingress_id', None))
+            object.__setattr__(query, '_policy_route', route)
+            await self.ap.message_policy_mgr.bind_query(query)
+            await self._notify_platform_listeners(event, query=query)
+            ctx = await self.ap.plugin_connector.emit_event(message_received_event(query), query._listener_plugins)
+            object.__setattr__(query, '_message_received_dispatched', True)
+            command_handled = ctx.is_prevented_default()
+            if command_handled:
+                from ..pipeline import monitoring_helper
+
+                monitoring_helper.mark_plugin_handled(query, ctx)
+            query.message_chain = event.message_chain = ctx.event.message_chain
+            query.message_event.message_chain = query.message_chain
+            return query, command_handled
+        except BaseException:
+            await self.ap.query_pool.remove_query(query)
+            raise
+
     async def _handle_platform_event_body(
         self,
         event: platform_events.EBAEvent,
@@ -1060,31 +1715,95 @@ class RuntimeBot:
         node: str = '',
     ) -> None:
         results: list[typing.Any] = []
+        query = None
         try:
             await self._record_adapter_event(event, adapter)
             await self._persist_monitoring_ingress(event, adapter, execution_id)
 
-            primary_handler = (
-                self._handle_interaction_submission
-                if isinstance(event, platform_events.InteractionCallbackEvent)
-                else self._dispatch_eba_event_to_processor
-            )
-            subscriptions = self._get_event_bindings_from_value(getattr(self.bot_entity, 'plugin_processors', []))
-            seen = set()
-            tasks = [self._run_event_delivery(primary_handler, event, adapter, execution_id=execution_id)]
-            for subscription in subscriptions:
-                processor_uuid = subscription.get('processor_uuid')
-                if not processor_uuid or processor_uuid in seen or not subscription.get('enabled', True):
-                    continue
-                seen.add(processor_uuid)
-                tasks.append(
-                    self._run_event_delivery(
-                        self._dispatch_plugin_subscription, event, adapter, processor_uuid, execution_id
+            command_handled = False
+            if isinstance(event, platform_events.MessageReceivedEvent):
+                query, command_handled = await self._begin_message(event, adapter)
+                if command_handled:
+                    from ..pipeline import monitoring_helper
+                    from ..telemetry import trace as trace_mod
+
+                    if event._selected_route and event._selected_route.get('target_type') != 'discard':
+                        trace_mod.admit()
+                    owner = monitoring_helper.get_handled_by(query)
+                    results.append(
+                        await self._record_event_route_trace(
+                            event_type=event.type,
+                            status='delivered',
+                            target_type='plugin',
+                            target_uuid=owner,
+                            text=f'{event.type} handled by {owner}',
+                            binding=event._selected_route,
+                            details={'hook': 'MessageReceived'},
+                        )
                     )
+            command_settings = getattr(self.bot_entity, 'command_settings', None) or {}
+            if (
+                isinstance(event, platform_events.MessageReceivedEvent)
+                and command_settings.get('enabled', True)
+                and not command_handled
+            ):
+                cmd_tasks = [
+                    self._run_event_delivery(
+                        self._try_handle_plugin_command,
+                        event=event,
+                        adapter=adapter,
+                        execution_id=execution_id,
+                        node=node,
+                    )
+                ]
+                cmd_results = await asyncio.gather(*cmd_tasks, return_exceptions=True)
+                if cmd_results and isinstance(cmd_results[0], dict):
+                    command_handled = True
+                    results = cmd_results
+                elif cmd_results and cmd_results[0] is True:
+                    command_handled = True
+                    results = [None]
+                elif cmd_results and isinstance(cmd_results[0], BaseException):
+                    results = cmd_results
+                    command_handled = True
+
+            denial = getattr(event, '_command_denial', None)
+            if denial:
+                results.append(denial)
+            if not command_handled or denial:
+                primary_handler = (
+                    self._handle_interaction_submission
+                    if isinstance(event, platform_events.InteractionCallbackEvent)
+                    else self._dispatch_eba_event_to_processor
                 )
-            # Start all deliveries together. A slow or failed subscriber cannot block
-            # another subscriber or the primary route from receiving the event.
-            results = await asyncio.gather(*tasks, return_exceptions=True)
+                subscriptions = self._get_event_bindings_from_value(getattr(self.bot_entity, 'plugin_processors', []))
+                seen = set()
+                tasks = []
+                if not command_handled:
+                    tasks.append(self._run_event_delivery(primary_handler, event, adapter, execution_id=execution_id))
+                if (
+                    not isinstance(event, platform_events.MessageReceivedEvent)
+                    and getattr(self.ap, 'plugin_connector', None) is not None
+                ):
+                    tasks.append(self._run_event_delivery(self._notify_platform_listeners, event))
+                for subscription in subscriptions:
+                    processor_uuid = subscription.get('processor_uuid')
+                    if not processor_uuid or processor_uuid in seen or not subscription.get('enabled', True):
+                        continue
+                    seen.add(processor_uuid)
+                    if subscription.get('kind') == 'workflow':
+                        tasks.append(
+                            self._run_event_delivery(self._dispatch_workflow_listener, event, adapter, processor_uuid)
+                        )
+                        continue
+                    tasks.append(
+                        self._run_event_delivery(
+                            self._dispatch_plugin_subscription, event, adapter, processor_uuid, execution_id
+                        )
+                    )
+                # Start all deliveries together. A slow or failed subscriber cannot block
+                # another subscriber or the primary route from receiving the event.
+                results.extend(await asyncio.gather(*tasks, return_exceptions=True))
         except BaseException as exc:
             from ..telemetry.execution import describe_exception, is_cancellation
 
@@ -1093,6 +1812,9 @@ class RuntimeBot:
             )
             await self._persist_monitoring_ingress(event, adapter, execution_id, 'failed', [exc])
             raise
+        finally:
+            if query is not None and not getattr(query, '_handed_to_messaging', False):
+                await self.ap.query_pool.remove_query(query)
 
         # Recorded after handling so the inbound stage carries the real outcome
         # instead of a hardcoded success.
@@ -1104,11 +1826,12 @@ class RuntimeBot:
                 except Exception:
                     pass
         self._record_platform_event(event, adapter, outcome, error_detail, node)
+        route_failed = any(isinstance(result, dict) and result.get('status') == 'failed' for result in results)
         await self._persist_monitoring_ingress(
             event,
             adapter,
             execution_id,
-            {'success': 'completed', 'skipped': 'ignored'}.get(outcome, 'failed'),
+            'failed' if route_failed else {'success': 'completed', 'skipped': 'ignored'}.get(outcome, 'failed'),
             results,
         )
 
@@ -1123,6 +1846,28 @@ class RuntimeBot:
             async with tenant_scope(self.workspace_uuid):
                 return await handler(*args, **kwargs)
         return await handler(*args, **kwargs)
+
+    async def _notify_platform_listeners(self, event, query=None):
+        try:
+            hook = self._eba_event_to_plugin_event(event)
+            if hook is None:
+                return
+            hook.inherit_execution_scope(self.execution_context)
+            if query is not None:
+                hook.query = query
+                hook.query_uuid = query.query_uuid
+                listeners = query._listener_plugins
+            else:
+                route = self._resolve_eba_event_binding(event, event.type) or {}
+                policy = policy_schema.resolve_policy(
+                    getattr(self.bot_entity, 'message_policy', None), route.get('policy')
+                )
+                await self.ap.plugin_connector.require_workspace_context(self.execution_context)
+                listeners = policy_schema.enabled_plugins(policy)
+            if listeners != []:
+                await self.ap.plugin_connector.emit_event(hook, listeners)
+        except Exception as exc:
+            await self.logger.warning(f'Plugin notification for {event.type} failed: {exc}')
 
     async def _dispatch_plugin_subscription(self, event, adapter, processor_uuid, execution_id=None):
         event_type = event.type
@@ -1174,10 +1919,12 @@ class RuntimeBot:
         event_binding: dict | None = None,
         agent: dict | None = None,
         execution_id: str | None = None,
+        *,
+        admitted_query=None,
     ) -> dict[str, typing.Any]:
         event_type = getattr(event, 'type', None) or event.__class__.__name__
 
-        if isinstance(event, platform_events.MessageReceivedEvent):
+        if admitted_query is None and isinstance(event, platform_events.MessageReceivedEvent):
             interaction_manager = getattr(getattr(self.ap, 'agent_run_orchestrator', None), 'interaction_manager', None)
         else:
             interaction_manager = None
@@ -1200,7 +1947,11 @@ class RuntimeBot:
                     return {'status': 'delivered', 'interaction': 'text_reply'}
 
         if event_binding is None:
-            event_binding = self._resolve_eba_event_binding(event, event_type)
+            event_binding = (
+                event._selected_route
+                if hasattr(event, '_selected_route')
+                else self._resolve_eba_event_binding(event, event_type)
+            )
         if event_binding is None:
             return await self._record_event_route_trace(
                 event_type=event_type,
@@ -1291,6 +2042,7 @@ class RuntimeBot:
                         adapter,
                         pipeline_uuid=event_binding.get('target_uuid'),
                         routed_by_event_binding=True,
+                        route_id=str(event_binding.get('id') or '') or None,
                     )
                 return await self._record_event_route_trace(
                     event_type=event_type,
@@ -1301,6 +2053,18 @@ class RuntimeBot:
                     text=f'Event {event_type} delivered to Pipeline {event_binding.get("target_uuid") or ""}'.strip(),
                     node=route_node,
                 )
+        if target_type == 'workflow':
+            from ..telemetry import trace as trace_mod
+
+            async with contextlib.AsyncExitStack() as stack:
+                query = getattr(event, '_entry_query', None)
+                altered = None
+                if query is not None and query is not admitted_query:
+                    event, altered, outcome = await self._admit_normal_message(stack, event, event_binding, query)
+                    if outcome is not None:
+                        return outcome
+                with trace_mod.stage_scope() as node:
+                    return await self._dispatch_eba_workflow(event, adapter, event_binding, query, altered, node)
         if target_type not in {'agent', 'event_processor'}:
             return await self._record_event_route_trace(
                 event_type=event_type,
@@ -1386,7 +2150,94 @@ class RuntimeBot:
                 text=f'Event {event_type} target agent has no runner: {target_uuid}',
             )
 
+        query = getattr(event, '_entry_query', None)
+        async with contextlib.AsyncExitStack() as stack:
+            altered = None
+            if query is not None and query is not admitted_query and target_type == 'agent':
+                event, altered, outcome = await self._admit_normal_message(stack, event, event_binding, query)
+                if outcome is not None:
+                    return outcome
+            return await self._deliver_runner_event(event, adapter, execution_id, event_binding, binding, altered)
+
+    async def _admit_normal_message(self, stack, event, event_binding, query):
+        runtime = query._message_policy
+        group = query.launcher_type == provider_session.LauncherTypes.GROUP
+        query.message_chain = query.message_chain.model_copy(deep=True)
+        item = await stack.enter_async_context(runtime.admit(query))
+        if item:
+            return event, None, await self._record_policy_drop(event, event_binding, item)
+        event = event.model_copy(update={'message_chain': query.message_chain})
+        query.message_event.message_chain = query.message_chain
+        hook = plugin_events.GroupNormalMessageReceived if group else plugin_events.PersonNormalMessageReceived
+        ctx = await self.ap.plugin_connector.emit_event(
+            hook(
+                launcher_type=query.launcher_type.value,
+                launcher_id=query.launcher_id,
+                sender_id=query.sender_id,
+                query=query,
+                message_event=query.message_event,
+                message_chain=query.message_chain,
+                text_message=str(query.message_chain),
+            ),
+            query._listener_plugins,
+        )
+        if ctx.is_prevented_default():
+            from ..pipeline import monitoring_helper
+
+            monitoring_helper.mark_plugin_handled(query, ctx)
+            if ctx.event.reply_message_chain is not None:
+                await runtime.send_command_reply(query, ctx.event.reply_message_chain)
+            return (
+                event,
+                None,
+                await self._record_event_route_trace(
+                    event_type=event.type,
+                    binding=event_binding,
+                    target_type='plugin',
+                    status='delivered',
+                    target_uuid=monitoring_helper.get_handled_by(query),
+                    text=f'{hook.__name__} handled by plugin',
+                    details={'hook': 'NormalMessageReceived'},
+                ),
+            )
+        return event, ctx.event.user_message_alter, None
+
+    async def _record_policy_drop(self, event, binding, item):
+        query = getattr(event, '_entry_query', None)
+        notice = getattr(query, '_policy_drop_notice', None)
+        runtime = getattr(query, '_message_policy', None)
+        if (
+            notice
+            and runtime is not None
+            and callable(getattr(runtime, 'send_notice', None))
+            and callable(getattr(runtime, 'build_notice', None))
+        ):
+            try:
+                await runtime.send_notice(query, runtime.build_notice(query.message_event, notice))
+            except Exception as exc:
+                await self.logger.warning(f'Failed to send policy drop notice: {exc}')
+        reason = policy_schema.drop_reason(self.bot_entity.uuid, binding, item)
+        return await self._record_event_route_trace(
+            event_type=event.type,
+            binding=binding,
+            status='discarded',
+            failure_code='message_policy',
+            details={'policy_layer': reason.split(':', 1)[0], 'policy_item': item.split('.', 1)[1]},
+            reason=reason,
+            text=reason,
+        )
+
+    async def _deliver_runner_event(self, event, adapter, execution_id, event_binding, binding, altered):
+        target_type = event_binding['target_type']
+        target_uuid = event_binding.get('target_uuid')
+        event_type = event.type
         envelope = self._eba_event_to_agent_envelope(event, adapter, execution_id)
+        if altered is not None:
+            if isinstance(altered, str):
+                envelope.input = AgentInput(text=altered, contents=[{'type': 'text', 'text': altered}])
+            else:
+                parts = altered if isinstance(altered, list) else [altered]
+                envelope.input = AgentInput(text=''.join(part.text or '' for part in parts), contents=parts)
         if target_type == 'agent' and isinstance(event, platform_events.MessageReceivedEvent):
             envelope.delivery.supports_streaming = True
         if target_type == 'event_processor':
@@ -1426,6 +2277,11 @@ class RuntimeBot:
                                 '_delivery_adapter': adapter,
                                 '_platform_event': event,
                                 '_execution_context': self.execution_context,
+                                **(
+                                    {'_entry_query': event._entry_query}
+                                    if target_type == 'agent' and hasattr(event, '_entry_query')
+                                    else {}
+                                ),
                             },
                         ):
                             # Results are journaled by the orchestrator; platform sends require explicit actions.
@@ -1519,6 +2375,550 @@ class RuntimeBot:
         except Exception as e:
             await self.logger.error(f'Failed to record discarded message: {e}')
 
+    def _command_body(self, event):
+        """Text after the bot's command prefix, or None when the message is not a command."""
+        settings = getattr(self.bot_entity, 'command_settings', None) or {}
+        if not isinstance(settings, dict) or not settings.get('enabled', True):
+            return None
+        if isinstance(event, PlatformCommandEvent):
+            return f'{event.command_name} {event.command_args}'.strip() or None
+        text = self._command_text_from_event(event)
+        prefixes = settings.get('prefixes', ['/'])
+        if not isinstance(prefixes, list) or not prefixes:
+            prefixes = ['/']
+        for prefix in sorted((p for p in prefixes if isinstance(p, str) and p), key=len, reverse=True):
+            if text and text.startswith(prefix):
+                return text[len(prefix) :].strip() or None
+        return None
+
+    async def _match_workflow_command(self, event):
+        """Return (workflow, trigger, body, args text) for a workflow command trigger, else None."""
+        from ..workflow.triggers import triggers_of
+
+        service = getattr(self.ap, 'workflow_service', None)
+        if service is None or not isinstance(event, platform_events.MessageReceivedEvent):
+            return None
+        body = self._command_body(event)
+        if not body:
+            return None
+        name, _, rest = body.partition(' ')
+        for workflow in await service.command_workflows(self.execution_context):
+            for trigger in triggers_of(workflow, 'command'):
+                bots = trigger.get('bots', 'all')
+                if name not in (trigger['name'], *(trigger.get('aliases') or [])):
+                    continue
+                if bots != 'all' and self.bot_entity.uuid not in bots:
+                    continue
+                return workflow, trigger, body, rest.strip()
+        return None
+
+    async def _try_handle_workflow_command(self, event, adapter, node=''):
+        """Run a workflow whose command trigger matches; system and plugin commands win first."""
+        matched = await self._match_workflow_command(event)
+        if matched is None:
+            return False
+        workflow, trigger, body, rest = matched
+        return await self._run_workflow_command(event, adapter, workflow, trigger, body, rest, node)
+
+    async def _run_workflow_command(self, event, adapter, workflow, trigger, body, rest, node):
+        from ..telemetry import trace as trace_mod
+        from ..workflow.triggers import parse_command_args
+
+        trace_mod.admit()
+        query = getattr(event, '_entry_query', None)
+        runtime = getattr(query, '_message_policy', None)
+        binding = {
+            **(getattr(event, '_selected_route', None) or {}),
+            'id': f'command:{trigger["name"]}',
+            'target_type': 'workflow',
+            'target_uuid': workflow['uuid'],
+        }
+
+        async def answer(text):
+            chain = platform_message.MessageChain([platform_message.Plain(text=text)])
+            if runtime is not None:
+                await runtime.send_command_reply(query, chain)
+            else:
+                await adapter.reply_message(message_source=event.to_legacy_event(), message=chain, quote_origin=False)
+
+        if trigger.get('admin_only'):
+            is_admin = await self.ap.cmd_mgr.is_admin(
+                self.execution_context.workspace_uuid, self.bot_entity.uuid, 'person', event.sender.id, event.sender.id
+            )
+            if not is_admin:
+                settings = getattr(self.bot_entity, 'command_settings', None) or {}
+                if settings.get('denied_reply', 'silent') == 'notice':
+                    await answer(t('Permission denied'))
+                return True
+        args, missing = parse_command_args(trigger, rest)
+        if missing:
+            usage = ' '.join(f'<{arg["name"]}>' for arg in trigger.get('args') or [])
+            await answer(t('Usage: /{command} {usage}', command=trigger['name'], usage=usage))
+            return True
+        async with self._admit_command(query, body) as item:
+            if item:
+                return await self._record_policy_drop(event, binding, item)
+            return await self._dispatch_eba_workflow(
+                event,
+                adapter,
+                binding,
+                query=query,
+                node=node or None,
+                command={'args': args, 'start': trigger.get('start')},
+            )
+
+    async def run_triggered_workflow(self, workflow, trigger_type, data, target=None, start=None):
+        """Run a schedule or webhook trigger through this bot; replies go to ``target``."""
+        from ..workflow.entities import MessageContext
+        from ..workflow.operations import platform_session
+        from ..workflow.runtime import WorkflowRuntime
+
+        await self.assert_execution_active()
+
+        async def reply_sender(chain, quote):
+            if target is None:
+                raise ValueError('Nothing to reply to here; use the send step')
+            await self.adapter.send_message(target['type'], target['id'], chain)
+
+        runtime = WorkflowRuntime(self.execution_context, reply_sender, self.adapter.send_message)
+        runtime.platform_session = platform_session(
+            bot_uuid=self.bot_entity.uuid,
+            context={
+                'delivery': {
+                    'surface': 'platform',
+                    'reply_target': {
+                        'target_type': target['type'],
+                        'target_id': target['id'],
+                        **({'group_id': target['id']} if target['type'] == 'group' else {}),
+                    }
+                    if target
+                    else {},
+                }
+            },
+        )
+        payload = data.get('payload') if isinstance(data.get('payload'), dict) else {}
+        message_context = MessageContext(
+            message_id='',
+            message_content=str(payload.get('text', '')) if trigger_type == 'webhook' else '',
+            sender_id='',
+            platform=type(self.adapter).__name__,
+            conversation_id=target['id'] if target else '',
+            is_group=bool(target and target['type'] == 'group'),
+            group_id=target['id'] if target and target['type'] == 'group' else None,
+        )
+        return await self.ap.workflow_service.execute_workflow(
+            self.execution_context,
+            workflow['uuid'],
+            trigger_type=trigger_type,
+            trigger_data=data,
+            message_context=message_context,
+            session_id=f'{target["type"]}_{target["id"]}' if target else trigger_type,
+            runtime=runtime,
+            start=start,
+        )
+
+    def _workflow_platform_context(self, event, adapter) -> dict[str, typing.Any]:
+        """Event targets frozen like an Agent envelope, without rendering the message input."""
+        target_type, target_id, metadata = self._infer_reply_target(event)
+        actor = self._infer_actor_context(event)
+        subject = self._infer_subject_context(event)
+        return {
+            'event_type': event.type,
+            'data': self._compact_event_data(event),
+            'actor': actor.model_dump(mode='json') if actor else None,
+            'subject': subject.model_dump(mode='json') if subject else None,
+            'delivery': {
+                'surface': 'platform',
+                'reply_target': {
+                    'target_type': target_type,
+                    'target_id': target_id,
+                    'message_id': getattr(event, 'message_id', None),
+                    **metadata,
+                },
+                'platform_capabilities': {
+                    'adapter': adapter.__class__.__name__,
+                    'event_type': event.type,
+                    'supported_apis': self._get_adapter_supported_apis(adapter),
+                },
+            },
+        }
+
+    async def _reply_to_workflow_event(self, runtime, chain, quote):
+        """Answer an event the way Agents do: some platforms need the event's own credential."""
+        from ..agent.runner.platform_tools import execute_platform_tool
+
+        session = runtime.platform_session
+        context = session['authorization']['platform_context']
+        target = context['delivery']['reply_target']
+        text = ''.join(part.text for part in chain if isinstance(part, platform_message.Plain))
+        if quote and target.get('message_id'):
+            chain = platform_message.MessageChain(
+                [
+                    platform_message.Quote(
+                        id=target['message_id'],
+                        group_id=target.get('group_id'),
+                        sender_id=(context.get('actor') or {}).get('actor_id'),
+                        target_id=target.get('target_id'),
+                        origin=platform_message.MessageChain([]),
+                    ),
+                    *chain,
+                ]
+            )
+        await execute_platform_tool(
+            self.ap, self.execution_context, session, 'event_reply', {'text': text or '[message]'}, message_chain=chain
+        )
+
+    async def _record_workflow_conversation(self, event, workflow, message, kind, chat, runtime, failed=False):
+        """Put what was said into the message records, like a Chat does."""
+        from ..persistence.session_summary_contract import build_monitoring_session_id
+
+        service = getattr(self.ap, 'monitoring_service', None)
+        if service is None or not chat:
+            return
+        shared = {
+            'bot_id': self.bot_entity.uuid,
+            'bot_name': self.bot_entity.name or self.bot_entity.uuid,
+            'pipeline_id': workflow['uuid'],
+            'pipeline_name': workflow['name'],
+            'session_id': build_monitoring_session_id(kind, chat, message.sender_id or None),
+            'platform': kind,
+            'user_id': message.sender_id or None,
+            'user_name': message.sender_name or None,
+            'handled_by': f'workflow:{workflow["uuid"]}',
+            'run_id': runtime.run_id,
+        }
+        try:
+            parent = None
+            if not runtime.recorded:
+                parent = await service.record_message(
+                    self.execution_context,
+                    message_content=event.message_chain.model_dump(),
+                    status='error' if failed else 'success',
+                    **shared,
+                )
+            for chain in runtime.replies:
+                await service.record_message(
+                    self.execution_context,
+                    message_content=chain.model_dump(),
+                    role='assistant',
+                    parent_message_id=parent,
+                    **shared,
+                )
+        except Exception as exc:
+            await self.logger.warning(f'Failed to record a workflow conversation: {exc}')
+
+    async def _call_from_workflow(
+        self, runtime, event, adapter, binding, kind, target, text, deliver, dispatch
+    ) -> dict[str, typing.Any]:
+        """Run a processor for a workflow step and return what it answered."""
+        from ..workflow.runtime import WorkflowRuntime
+
+        if kind == 'event_processor':
+            # It acts on the event itself and has no answer to pass on.
+            outcome = await self._dispatch_eba_event_to_processor(
+                event, adapter, event_binding={**binding, 'target_type': kind, 'target_uuid': target}
+            )
+            if outcome and outcome.get('status') == 'failed':
+                raise ValueError(outcome.get('reason') or 'The plugin processor failed')
+            return {'text': ''}
+        if kind == 'workflow':
+            collected: list[platform_message.MessageChain] = []
+
+            async def collect(chain, quote):
+                collected.append(chain)
+
+            child = WorkflowRuntime(
+                self.execution_context, runtime.reply_sender if deliver else collect, runtime.target_sender
+            )
+            child.depth = runtime.depth + 1
+            for name in ('platform_session', 'envelope', 'call', 'dispatch'):
+                setattr(child, name, getattr(runtime, name))
+            child.pause, child.idle = runtime.pause, runtime.idle
+            child.delivery = runtime.delivery if deliver else None
+            child.call = lambda *args: self._call_from_workflow(child, event, adapter, binding, *args, dispatch)
+            message = runtime.message.model_copy(update={'message_content': text})
+            await self.ap.workflow_service.execute_workflow(
+                self.execution_context,
+                target,
+                trigger_type='workflow',
+                message_context=message,
+                session_id=runtime.session_id,
+                user_id=runtime.user_id,
+                runtime=child,
+            )
+            if deliver:
+                runtime.replies.extend(child.replies)
+            answers = child.replies if deliver else collected
+        elif kind == 'chat':
+            answers = await self._run_chat(event, adapter, target, text, deliver)
+            # The Chat records the message, and the answers it sends itself.
+            runtime.recorded = True
+        else:
+            raise ValueError('Unsupported processor')
+        return {
+            'text': '\n'.join(
+                filter(
+                    None,
+                    (
+                        ''.join(part.text for part in chain if isinstance(part, platform_message.Plain))
+                        for chain in answers
+                    ),
+                )
+            )
+        }
+
+    async def _run_chat(self, event, adapter, pipeline_uuid, text, deliver, timeout=300):
+        """Run a message through a Chat and wait; its answers are sent only when ``deliver`` is set."""
+        from ..telemetry import execution as telemetry_execution
+        from ..workflow.delivery import ChatAnswers
+
+        if not isinstance(event, platform_events.MessageReceivedEvent):
+            raise ValueError('A chat can only answer a received message')
+        if not await self._pipeline_target_exists(pipeline_uuid):
+            raise ValueError('The chat was not found')
+        forwarded = event.model_copy()
+        if text:
+            forwarded.message_chain = platform_message.MessageChain([platform_message.Plain(text=text)])
+        legacy = forwarded.to_legacy_event()
+        is_group = isinstance(legacy, platform_events.GroupMessage)
+        launcher_id = legacy.group.id if is_group else legacy.sender.id
+        if hasattr(adapter, 'get_launcher_id'):
+            launcher_id = adapter.get_launcher_id(legacy) or launcher_id
+        answers = ChatAnswers(adapter, deliver)
+        query = await self.ap.query_pool.add_query(
+            bot_uuid=self.bot_entity.uuid,
+            launcher_type=provider_session.LauncherTypes.GROUP if is_group else provider_session.LauncherTypes.PERSON,
+            launcher_id=launcher_id,
+            sender_id=legacy.sender.id,
+            message_event=legacy,
+            message_chain=legacy.message_chain,
+            adapter=adapter,
+            pipeline_uuid=pipeline_uuid,
+            routed_by_rule=True,
+            variables={'_cli_run_status': 'failed', **telemetry_execution.handoff(self.ap)},
+            execution_context=self.execution_context,
+        )
+        # add_query does not yield after enqueueing, so nothing runs before this.
+        completed = asyncio.Event()
+        object.__setattr__(query, '_completion_event', completed)
+        # The workflow's message was admitted by the bot already.
+        object.__setattr__(query, '_workflow_admitted', True)
+        object.__setattr__(query, '_answer_collected', not deliver)
+        object.__setattr__(query, 'adapter', answers)
+        try:
+            await asyncio.wait_for(completed.wait(), timeout)
+        except asyncio.TimeoutError as exc:
+            raise ValueError(f'The chat did not finish within {timeout} seconds') from exc
+        if query.variables.get('_cli_run_status') != 'completed' and not answers.chains:
+            raise ValueError(str(query.variables.get('_cli_run_error') or 'The chat did not answer'))
+        return answers.chains
+
+    async def _dispatch_workflow_listener(self, event, adapter, workflow_uuid):
+        """Run a workflow alongside the processor that handles this event."""
+        from ..workflow.triggers import accepts_event
+
+        workflow = await self.ap.workflow_service.get_workflow(self.execution_context, workflow_uuid)
+        if not workflow or not workflow.get('is_enabled', True) or not accepts_event(workflow, event.type):
+            return None
+        return await self._dispatch_eba_workflow(
+            event,
+            adapter,
+            {
+                'id': f'workflow_listener:{workflow_uuid}',
+                'target_type': 'workflow',
+                'target_uuid': workflow_uuid,
+                'event_pattern': event.type,
+            },
+            listening=True,
+        )
+
+    async def _dispatch_eba_workflow(
+        self, event, adapter, binding, query=None, altered=None, node=None, command=None, listening=False
+    ):
+        from ..api.http.service.workflow import WorkflowExecutionFailedError
+        from ..telemetry import trace as trace_mod
+        from ..workflow.entities import MessageContext
+        from ..workflow.operations import platform_session
+        from ..workflow.runtime import WorkflowRuntime
+        from ..workflow.triggers import accepts_event
+        from .processing_indicator import processing_indicator
+
+        target_uuid = binding.get('target_uuid')
+        failure_code = None
+        reason = None
+        is_message = isinstance(event, platform_events.MessageReceivedEvent)
+        workflow = await self.ap.workflow_service.get_workflow(self.execution_context, target_uuid)
+        if not workflow or not workflow.get('is_enabled', True):
+            failure_code, reason = 'processor_not_found', 'Workflow not found or disabled'
+        elif command is None and not accepts_event(workflow, event.type):
+            failure_code, reason = 'processor_incompatible', 'Workflow has no trigger for this event'
+        if failure_code is None:
+            reply_type, reply_id, _ = self._infer_reply_target(event)
+            person = getattr(event, 'user', None) or getattr(event, 'user_id', None)
+            if not reply_id and person:
+                # Friend and feedback events have no chat; answer the person.
+                reply_type, reply_id = 'person', str(getattr(person, 'id', person))
+
+            async def reply_sender(chain, quote):
+                if not is_message:
+                    if not reply_type or not reply_id:
+                        raise ValueError('This event has no reply destination')
+                    await self._reply_to_workflow_event(runtime, chain, quote)
+                    return
+                if query is None:
+                    await adapter.reply_message(event.to_legacy_event(), chain, quote_origin=quote)
+                    return
+                from ..agent.runner.reply_stream import apply_normal_message_responded
+
+                # Same order as the Agent reply path: plugins see the raw reply
+                # first, then the outbound policy shapes what is delivered.
+                chain = await apply_normal_message_responded(query, chain)
+                if chain is None:
+                    return 'plugin_prevented'
+                policy = query._message_policy
+                chain = await policy.prepare_reply_chain(query, chain)
+                if chain is None:
+                    return 'outbound_block'
+                await adapter.reply_message(
+                    message_source=query.message_event, message=chain, quote_origin=quote or policy.quote_origin
+                )
+
+            runtime = WorkflowRuntime(self.execution_context, reply_sender, adapter.send_message)
+            runtime.depth = getattr(event, '_workflow_depth', 0)
+            runtime.platform_session = platform_session(
+                bot_uuid=self.bot_entity.uuid,
+                context=self._workflow_platform_context(event, adapter),
+            )
+            target = runtime.platform_session['authorization']['platform_context']['delivery']['reply_target']
+            if not target.get('target_id'):
+                target.update(target_type=reply_type, target_id=reply_id)
+
+            async def dispatch(handoff):
+                if not is_message:
+                    raise ValueError('Handoff requires a message')
+                forwarded = event.model_copy()
+                if 'text' in handoff and handoff['text'] is not None:
+                    if query is None:
+                        raise ValueError('Cannot filter replacement text without the original message policy')
+                    verdict = await query._message_policy.filter_inbound(query, handoff['text'])
+                    if not verdict.allowed:
+                        raise ValueError(verdict.user_notice or 'The bot content filter blocked the handoff message')
+                    text = verdict.text if verdict.rewritten else handoff['text']
+                    forwarded.message_chain = platform_message.MessageChain([platform_message.Plain(text=text)])
+                object.__setattr__(forwarded, '_workflow_depth', runtime.depth + 1)
+                target = 'pipeline' if handoff['target_type'] == 'chat' else handoff['target_type']
+                if query is not None and target == 'pipeline':
+                    object.__setattr__(query, '_workflow_admitted', True)
+                outcome = await self._dispatch_eba_event_to_processor(
+                    forwarded,
+                    adapter,
+                    event_binding={**binding, 'target_type': target, 'target_uuid': handoff['target_uuid']},
+                    admitted_query=query,
+                )
+                if outcome.get('status') == 'failed':
+                    raise ValueError(outcome.get('reason') or 'Workflow handoff failed')
+
+            runtime.dispatch = dispatch
+            runtime.envelope = lambda: self._eba_event_to_agent_envelope(event, adapter)
+            if is_message:
+                runtime.delivery = {
+                    '_delivery_adapter': adapter,
+                    '_platform_event': event,
+                    **({'_entry_query': query} if query is not None else {}),
+                }
+
+            async def call(kind, target, text, deliver):
+                return await self._call_from_workflow(
+                    runtime, event, adapter, binding, kind, target, text, deliver, dispatch
+                )
+
+            runtime.call = call
+            if altered is not None and not isinstance(altered, str):
+                parts = altered if isinstance(altered, list) else [altered]
+                altered = ''.join(part.text or '' for part in parts)
+            sender = next(
+                (
+                    getattr(event, name)
+                    for name in ('sender', 'member', 'user', 'editor', 'operator', 'inviter')
+                    if getattr(event, name, None)
+                ),
+                None,
+            )
+            if sender is None and getattr(event, 'user_id', None):
+                sender = platform_entities.User(id=event.user_id)
+            message_context = MessageContext(
+                message_id=str(getattr(event, 'message_id', '')),
+                message_content=altered
+                if altered is not None
+                else ''.join(
+                    part.text
+                    for part in getattr(event, 'message_chain', None) or getattr(event, 'new_content', None) or []
+                    if isinstance(part, platform_message.Plain)
+                ),
+                sender_id=str(getattr(sender, 'id', '')),
+                sender_name=getattr(sender, 'nickname', '') or '',
+                platform=type(adapter).__name__,
+                conversation_id=reply_id or '',
+                is_group=reply_type == 'group',
+                group_id=reply_id if reply_type == 'group' else None,
+            )
+            runtime.message = message_context
+            try:
+                with trace_mod.scope(route_ref=self._route_ref(binding)):
+                    indicator = contextlib.AsyncExitStack()
+
+                    async def show_processing():
+                        if not listening:
+                            await indicator.enter_async_context(processing_indicator(adapter, reply_type, reply_id))
+
+                    @contextlib.asynccontextmanager
+                    async def idle():
+                        # The bot is not busy while it waits for someone, and takes other events.
+                        await indicator.aclose()
+                        event_waiting.release()
+                        yield
+                        await show_processing()
+
+                    runtime.idle = idle
+                    async with indicator:
+                        await show_processing()
+                        await self.ap.workflow_service.execute_workflow(
+                            self.execution_context,
+                            target_uuid,
+                            trigger_type='command' if command else 'message' if is_message else 'event',
+                            trigger_data={
+                                **event.model_dump(mode='json', exclude={'source_platform_object', 'legacy_event'}),
+                                **({'args': command['args']} if command else {}),
+                            },
+                            message_context=message_context,
+                            session_id=f'{reply_type}_{reply_id}',
+                            user_id=message_context.sender_id,
+                            runtime=runtime,
+                            start=command.get('start') if command else None,
+                        )
+            except WorkflowExecutionFailedError as exc:
+                failure_code, reason = 'runner_failed', str(exc)
+            if is_message and not listening and not runtime.depth:
+                await self._record_workflow_conversation(
+                    event, workflow, message_context, reply_type, reply_id, runtime, failed=failure_code is not None
+                )
+        return await self._record_event_route_trace(
+            event_type=event.type,
+            status='failed' if failure_code else 'delivered',
+            level='warning' if failure_code else 'info',
+            binding=binding,
+            target_type='workflow',
+            node=node,
+            details={
+                'route_ref': self._route_ref(binding),
+                **({'handoff': runtime.handoff} if failure_code is None and runtime.handoff else {}),
+            },
+            target_uuid=target_uuid,
+            failure_code=failure_code,
+            reason=reason,
+            text=reason or f'Event {event.type} delivered to Workflow {target_uuid}',
+        )
+
     async def _handle_legacy_message_event(
         self,
         event: platform_events.FriendMessage | platform_events.GroupMessage,
@@ -1526,6 +2926,7 @@ class RuntimeBot:
         pipeline_uuid_override: str | None = None,
         routed_by_event_binding: bool = False,
         variables: dict[str, typing.Any] | None = None,
+        route_id: str | None = None,
     ) -> None:
         await self.assert_execution_active()
         is_group_message = isinstance(event, platform_events.GroupMessage)
@@ -1540,7 +2941,7 @@ class RuntimeBot:
             component for component in event.message_chain if isinstance(component, platform_message.Image)
         ]
 
-        await self.logger.info(
+        await self.logger.debug(
             f'{event.message_chain}',
             images=image_components,
             message_session_id=f'{launcher_kind}_{launcher_id}',
@@ -1602,7 +3003,10 @@ class RuntimeBot:
             routed_by_rule=routed_by_rule,
             variables=variables,
             execution_context=self.execution_context,
+            route_id=route_id,
         )
+        if hasattr(event, '_entry_query'):
+            object.__setattr__(event._entry_query, '_handed_to_messaging', True)
 
     async def _handle_interaction_submission(
         self,
@@ -1682,17 +3086,22 @@ class RuntimeBot:
         adapter: abstract_platform_adapter.AbstractMessagePlatformAdapter,
         pipeline_uuid: str | None = None,
         routed_by_event_binding: bool = False,
+        route_id: str | None = None,
     ) -> None:
         if not isinstance(event, platform_events.MessageReceivedEvent):
             event_type = getattr(event, 'type', None) or event.__class__.__name__
             await self.logger.warning(f'Event {event_type} cannot be dispatched to legacy Pipeline')
             return
 
+        legacy = event.to_legacy_event()
+        if hasattr(event, '_entry_query'):
+            object.__setattr__(legacy, '_entry_query', event._entry_query)
         await self._handle_legacy_message_event(
-            event.to_legacy_event(),
+            legacy,
             adapter,
             pipeline_uuid_override=pipeline_uuid,
             routed_by_event_binding=routed_by_event_binding,
+            route_id=route_id,
         )
 
     async def initialize(self):
@@ -1721,6 +3130,14 @@ class RuntimeBot:
                     return await listener(*args, **kwargs)
 
             return wrapped
+
+        def event_listener(listener):
+            scoped = tenant_scoped_listener(listener)
+
+            async def handle(*args, **kwargs):
+                return await event_waiting.handle(lambda: scoped(*args, **kwargs), self._waiting_events)
+
+            return handle
 
         def websocket_pipeline_uuid(event, adapter):
             if adapter.__class__.__name__ != 'WebSocketAdapter':
@@ -1762,11 +3179,11 @@ class RuntimeBot:
         if 'message.received' not in supported_events:
             self.adapter.register_listener(
                 platform_events.FriendMessage,
-                tenant_scoped_listener(on_friend_message),
+                event_listener(on_friend_message),
             )
             self.adapter.register_listener(
                 platform_events.GroupMessage,
-                tenant_scoped_listener(on_group_message),
+                event_listener(on_group_message),
             )
 
         async def on_message_recalled(
@@ -1851,10 +3268,24 @@ class RuntimeBot:
 
         self.adapter.register_listener(
             platform_events.EBAEvent,
-            tenant_scoped_listener(on_eba_event),
+            event_listener(on_eba_event),
         )
+        if isinstance(self.adapter, PlatformCommandRegistrar):
 
-    def _observe_alert(self, *, error: Exception | None = None, recovered: bool = False) -> None:
+            async def sync_commands():
+                try:
+                    await self.ap.bot_service.sync_platform_commands(self.execution_context, self.bot_entity.uuid)
+                except Exception as exc:
+                    await self.logger.warning(f'Platform command synchronization failed: {type(exc).__name__}')
+
+            settings = self.bot_entity.command_settings or {}
+            self.adapter.configure_platform_commands(
+                settings.get('prefixes', ['/'])[0], tenant_scoped_listener(sync_commands)
+            )
+
+    def _observe_alert(
+        self, *, error_type: str | None = None, error_message: str | None = None, recovered: bool = False
+    ) -> None:
         """Report adapter crashes and restarts to Workspace alerts."""
 
         alert_service = getattr(self.ap, 'alert_service', None)
@@ -1871,28 +3302,31 @@ class RuntimeBot:
                     'bot_offline',
                     bot_entity.uuid,
                     getattr(bot_entity, 'name', None) or bot_entity.uuid,
-                    error_type=type(error).__name__ if error else None,
-                    error_message=str(error) if error else None,
+                    error_type=error_type,
+                    error_message=error_message,
                 )
         except Exception:
             pass
 
     async def run(self):
+        # run_async may return while adapter-owned listeners are still active.
+        if self.task_wrapper is not None or self._shutdown_started:
+            return
+
         async def exception_wrapper():
             try:
                 self.task_context.set_current_action('Running...')
                 self._observe_alert(recovered=True)
                 await self.adapter.run_async()
                 self.task_context.set_current_action('Exited.')
+            except asyncio.CancelledError:
+                self.task_context.set_current_action('Exited.')
+                raise
             except Exception as e:
-                if isinstance(e, asyncio.CancelledError):
-                    self.task_context.set_current_action('Exited.')
-                    return
-
-                traceback_str = traceback.format_exc()
                 self.task_context.set_current_action('Exited with error.')
-                self._observe_alert(error=e)
-                await self.logger.error(f'平台适配器运行出错:\n{e}\n{traceback_str}')
+                message = bot_error_message(e, self.bot_entity.adapter_config)
+                self._observe_alert(error_type=type(e).__name__, error_message=message)
+                await self.logger.error(f'平台适配器运行出错:\n{type(e).__name__}: {message}')
 
         self.task_wrapper = self.ap.task_mgr.create_task(
             exception_wrapper(),
@@ -1905,7 +3339,7 @@ class RuntimeBot:
             ],
             instance_uuid=self.execution_context.instance_uuid,
             workspace_uuid=self.execution_context.workspace_uuid,
-            placement_generation=(self.execution_context.placement_generation),
+            placement_generation=self.execution_context.placement_generation,
         )
 
     async def shutdown(self):
@@ -1913,8 +3347,11 @@ class RuntimeBot:
             if self._shutdown_complete:
                 return
 
+            self._shutdown_started = True
             wrapper = self.task_wrapper
             self.task_wrapper = None
+            for task in tuple(self._waiting_events):
+                task.cancel()
             try:
                 await asyncio.wait_for(self.adapter.kill(), timeout=15)
             finally:
@@ -1968,10 +3405,34 @@ class PlatformManager:
         )
         return instance_uuid, workspace_uuid, bot_uuid
 
+    def _invalidate_message_policy(self, key: tuple[str, str, str]) -> None:
+        """Drop compiled message policies of a bot whose runtime was replaced or removed."""
+        policy_mgr = getattr(self.ap, 'message_policy_mgr', None)
+        if policy_mgr is not None:
+            policy_mgr.invalidate_bot(key[1], key[2])
+
+    def find_runtime_bot(
+        self,
+        context: ExecutionContext | None,
+        bot_uuid: str,
+    ) -> RuntimeBot | None:
+        """Return a loaded bot of the caller's placement without touching the database.
+
+        For hot paths that already hold a validated execution scope. The
+        WebSocket proxy bot is not a stored bot and is never returned.
+        """
+        if context is None:
+            return None
+        bot = self._bots_by_key.get((context.instance_uuid, context.workspace_uuid, bot_uuid))
+        if bot is None or bot.placement_generation != context.placement_generation:
+            return None
+        return bot
+
     def _register_runtime_bot(self, bot: RuntimeBot) -> RuntimeBot | None:
         key = self._runtime_bot_key(bot)
         previous = self._bots_by_key.get(key)
         self._bots_by_key[key] = bot
+        self._invalidate_message_policy(key)
         self._bot_keys_by_workspace.setdefault(key[1], set()).add(key)
         self._bot_keys_by_uuid.setdefault(key[2], set()).add(key)
         return previous
@@ -1983,6 +3444,7 @@ class PlatformManager:
         bot = self._bots_by_key.pop(key, None)
         if bot is None:
             return None
+        self._invalidate_message_policy(key)
         workspace_keys = self._bot_keys_by_workspace.get(key[1])
         if workspace_keys is not None:
             workspace_keys.discard(key)
@@ -2350,7 +3812,8 @@ class PlatformManager:
             except platform_errors.AdapterNotFoundError as e:
                 self.ap.logger.warning(f'Adapter {e.adapter_name} not found, skipping bot {bot.uuid}')
             except Exception as e:
-                self.ap.logger.error(f'Failed to load bot {bot.uuid}: {e}\n{traceback.format_exc()}')
+                message = bot_error_message(e, bot.adapter_config)
+                self.ap.logger.error(f'Failed to load bot {bot.uuid}: {type(e).__name__}: {message}')
 
     async def load_bot(
         self,
@@ -2363,7 +3826,9 @@ class PlatformManager:
         if isinstance(bot_entity, sqlalchemy.Row):
             bot_entity = persistence_bot.Bot(**bot_entity._mapping)
         elif isinstance(bot_entity, dict):
-            bot_entity = persistence_bot.Bot(**bot_entity)
+            # Service dictionaries also carry derived fields such as platform_command_registration.
+            columns = persistence_bot.Bot.__table__.columns.keys()
+            bot_entity = persistence_bot.Bot(**{key: value for key, value in bot_entity.items() if key in columns})
 
         execution_context = self._normalize_execution_context(context, bot_uuid=bot_entity.uuid)
         await require_workspace_platform(self.ap, execution_context.workspace_uuid, bot_entity.adapter)
@@ -2409,21 +3874,20 @@ class PlatformManager:
                 execution_context=execution_context,
             )
 
-            if hasattr(adapter_inst, 'bind_runtime'):
-                adapter_inst.bind_runtime(runtime_bot)
-
-            await runtime_bot.initialize()
-
-            bot_key = self._runtime_bot_key(runtime_bot)
-            existing_bot = self._bots_by_key.get(bot_key)
-            if existing_bot is not None and existing_bot is not runtime_bot:
-                try:
-                    if existing_bot.enable:
-                        await existing_bot.shutdown()
-                except BaseException:
-                    if runtime_bot.enable:
+            try:
+                if hasattr(adapter_inst, 'bind_runtime'):
+                    adapter_inst.bind_runtime(runtime_bot)
+                await runtime_bot.initialize()
+                existing_bot = self._bots_by_key.get(self._runtime_bot_key(runtime_bot))
+                if existing_bot is not None and existing_bot.enable:
+                    await existing_bot.shutdown()
+            except BaseException:
+                if runtime_bot.enable:
+                    try:
                         await runtime_bot.shutdown()
-                    raise
+                    except Exception as exc:
+                        self.ap.logger.warning(f'Failed to clean up bot {bot_entity.uuid}: {type(exc).__name__}')
+                raise
             self._register_runtime_bot(runtime_bot)
 
             return runtime_bot
@@ -2444,17 +3908,12 @@ class PlatformManager:
             if proxy_bot.placement_generation != execution_context.placement_generation:
                 return None
             return proxy_bot
-        bot = self._bots_by_key.get(
-            (
-                execution_context.instance_uuid,
-                execution_context.workspace_uuid,
-                bot_uuid,
-            )
-        )
+        key = (execution_context.instance_uuid, execution_context.workspace_uuid, bot_uuid)
+        bot = self._bots_by_key.get(key)
         if bot is None or bot.placement_generation != execution_context.placement_generation:
             return None
         await require_workspace_platform(self.ap, execution_context.workspace_uuid, bot.bot_entity.adapter)
-        return bot
+        return bot if self._bots_by_key.get(key) is bot else None
 
     async def resolve_public_bot(self, route_key: str) -> RuntimeBot | None:
         """Resolve an opaque public bot UUID without consulting request headers."""
@@ -2477,7 +3936,7 @@ class PlatformManager:
             )
         except Exception:
             return None
-        if self._bots_by_key.get(key) is bot:
+        if self._bots_by_key.get(key) is bot and not bot._shutdown_started:
             return bot
         return None
 
@@ -2519,15 +3978,47 @@ class PlatformManager:
         return self.adapter_dict[name]
 
     def get_available_adapters_info(self) -> list[dict]:
-        return [
-            component.to_plain_dict() for component in self.adapter_components if component.metadata.name != 'websocket'
-        ]
+        result = []
+        for component in self.adapter_components:
+            if component.metadata.name == 'websocket':
+                continue
+            item = component.to_plain_dict()
+            # Whether the platform lets a bot write first, for scheduled sends and reminders.
+            if isinstance(item.get('spec'), dict):
+                item['spec']['proactive'] = proactive_info(component.metadata.name)
+            adapter_class = self.adapter_dict.get(component.metadata.name)
+            if adapter_class is not None and hasattr(adapter_class, 'command_registration_capability'):
+                item['spec']['command_registration'] = dataclasses.asdict(
+                    adapter_class.command_registration_capability()
+                )
+            result.append(item)
+        return result
+
+    async def sync_workspace_commands(self, context):
+        for bot in tuple(self.bots):
+            if (
+                bot.workspace_uuid == context.workspace_uuid
+                and bot.placement_generation == context.placement_generation
+                and isinstance(bot.adapter, PlatformCommandRegistrar)
+            ):
+                try:
+                    await self.ap.bot_service.sync_platform_commands(context, bot.bot_entity.uuid)
+                except Exception as exc:
+                    self.ap.logger.warning(f'Platform command synchronization failed: {type(exc).__name__}')
 
     def get_available_adapter_info_by_name(self, name: str) -> dict | None:
         name = canonical_adapter_name(name)
         for component in self.adapter_components:
             if component.metadata.name == name:
-                return component.to_plain_dict()
+                item = component.to_plain_dict()
+                if isinstance(item.get('spec'), dict):
+                    item['spec']['proactive'] = proactive_info(name)
+                adapter_class = self.adapter_dict.get(name)
+                if adapter_class is not None and hasattr(adapter_class, 'command_registration_capability'):
+                    item['spec']['command_registration'] = dataclasses.asdict(
+                        adapter_class.command_registration_capability()
+                    )
+                return item
         return None
 
     def get_available_adapter_manifest_by_name(self, name: str) -> engine.Component | None:

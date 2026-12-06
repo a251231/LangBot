@@ -16,11 +16,18 @@ import {
 import { toast } from 'sonner';
 import { useTranslation } from 'react-i18next';
 
+// 服务端会把敏感字段（含其中的 file_key）脱敏为该占位符，它不是真实文件
+const REDACTED_FILE_KEY = '***';
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const extractFileKeys = (obj: any): string[] => {
   const keys: string[] = [];
   if (obj && typeof obj === 'object') {
-    if ('file_key' in obj && typeof obj.file_key === 'string') {
+    if (
+      'file_key' in obj &&
+      typeof obj.file_key === 'string' &&
+      obj.file_key !== REDACTED_FILE_KEY
+    ) {
       keys.push(obj.file_key);
     }
     for (const value of Object.values(obj)) {

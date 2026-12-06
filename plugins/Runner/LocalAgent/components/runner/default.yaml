@@ -51,16 +51,6 @@ spec:
       type: boolean
       required: false
       default: true
-    - name: box-local-mounts
-      label:
-        en_US: Local Box mounts
-        zh_Hans: Box 本地挂载
-      description:
-        en_US: Comma-separated names configured by the administrator of a self-hosted Docker Box.
-        zh_Hans: 自托管 Docker Box 管理员配置的挂载名称，多个名称用逗号分隔。
-      type: string
-      required: false
-      default: ''
     - name: box-session-id-template
       label:
         en_US: Sandbox reuse
@@ -134,6 +124,16 @@ spec:
         field: box-enabled
         operator: eq
         value: true
+    - name: remove-think
+      label:
+        en_US: Remove Thinking Output
+        zh_Hans: 移除思考内容
+      description:
+        en_US: Strip the model's thinking (e.g. <think> blocks) from replies.
+        zh_Hans: 从回复中移除模型的思考内容（如 <think> 块）。
+      type: boolean
+      required: false
+      default: true
     - name: advanced-settings
       label:
         en_US: Advanced Settings
@@ -165,17 +165,6 @@ spec:
       type: integer
       required: false
       default: 300
-      show_if:
-        field: advanced-settings
-        operator: eq
-        value: true
-    - name: remove-think
-      label:
-        en_US: Remove Thinking Output
-        zh_Hans: 移除思考内容
-      type: boolean
-      required: false
-      default: false
       show_if:
         field: advanced-settings
         operator: eq

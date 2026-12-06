@@ -21,6 +21,7 @@ import math
 
 from langbot_plugin.runtime.plugin.logbuffer import PluginLogBuffer
 from langbot_plugin.api.proxies.langbot_api import SEND_MESSAGE_DEFAULT_TIMEOUT
+from langbot_plugin.entities.io.errors import ActionCallTimeoutError
 from langbot_plugin.entities.io.context import (
     ActionContext,
     ActionEnvelopeContext,
@@ -31,7 +32,11 @@ logger = logging.getLogger(__name__)
 
 # Timeout for long-running operations like command execution and tool calls (3 minutes)
 LONG_RUNNING_OPERATION_TIMEOUT = 180.0
+# Ceiling for forwarding a Runner tool call to the Host. The Runner side enforces
+# the run deadline and cancels the peer call, so this only guards a lost reply.
+RUNNER_TOOL_CALL_FORWARD_TIMEOUT = 86400.0
 KNOWLEDGE_RETRIEVAL_TIMEOUT = 120.0
+WEBHOOK_REQUEST_TIMEOUT = 30.0
 
 _UNTRUSTED_SCOPE_FIELDS = frozenset(
     {
@@ -100,6 +105,7 @@ class PluginConnectionHandler(handler.Handler):
         file_storage_dir: str | None = None,
         max_file_bytes: int | None = None,
         certified_shared_stdio: bool = False,
+        log_plugin: str | None = None,
     ):
         async def disconnect_callback(hdl: handler.Handler):
             logger.debug("disconnect_callback")
@@ -141,7 +147,7 @@ class PluginConnectionHandler(handler.Handler):
 
         # Capture the plugin subprocess's stderr (Python `logging` output) into
         # a per-plugin ring buffer so LangBot can show logs on the detail page.
-        self.log_buffer = PluginLogBuffer()
+        self.log_buffer = PluginLogBuffer(plugin=log_plugin)
         if self.stdio_process is not None and self.stdio_process.stderr is not None:
             self.log_buffer.start_reader(self.stdio_process.stderr)
 
@@ -274,6 +280,7 @@ class PluginConnectionHandler(handler.Handler):
                     registration_capability if prod_mode else None
                 ),
             )
+            self.supports_log_trace = data.get("log_trace") is True
             return handler.ActionResponse.success({})
 
         @self.action(PluginToRuntimeAction.REPLY_MESSAGE)
@@ -848,7 +855,11 @@ class PluginConnectionHandler(handler.Handler):
             return await forward_agent_action(
                 PluginToRuntimeAction.CALL_TOOL,
                 data,
-                LONG_RUNNING_OPERATION_TIMEOUT,
+                # Runner calls are bounded by the caller's run deadline (and the
+                # Host's per-source tool limits); don't cut them at 180s here.
+                RUNNER_TOOL_CALL_FORWARD_TIMEOUT
+                if data.get("run_id") is not None
+                else LONG_RUNNING_OPERATION_TIMEOUT,
             )
 
         @self.action(PluginToRuntimeAction.REQUEST_INTERACTION)
@@ -1302,12 +1313,15 @@ class PluginConnectionHandler(handler.Handler):
     ) -> dict[str, Any]:
         return await self.call_action(
             RuntimeToPluginAction.GET_PLUGIN_SLOT_CONTAINER,
-            {},
+            {"include_registered_events": True},
             action_context=binding,
         )
 
     async def get_plugin_container(self) -> dict[str, Any]:
-        resp = await self.call_action(RuntimeToPluginAction.GET_PLUGIN_CONTAINER, {})
+        resp = await self.call_action(
+            RuntimeToPluginAction.GET_PLUGIN_CONTAINER,
+            {"include_registered_events": True},
+        )
 
         return resp
 
@@ -1381,6 +1395,22 @@ class PluginConnectionHandler(handler.Handler):
         )
         return resp
 
+    async def call_webhook(
+        self,
+        webhook_name: str,
+        request: dict[str, Any],
+    ) -> dict[str, Any]:
+        try:
+            return await self.call_action(
+                RuntimeToPluginAction.WEBHOOK_REQUEST,
+                {"webhook_name": webhook_name, "request": request},
+                timeout=WEBHOOK_REQUEST_TIMEOUT,
+                cancel_peer_on_cancel=True,
+            )
+        except ActionCallTimeoutError:
+            # An error response would reach Core as a generic ActionCallError.
+            return {"error": "webhook_timeout"}
+
     async def emit_event(self, event_context: dict[str, Any]) -> dict[str, Any]:
         resp = await self.call_action(
             RuntimeToPluginAction.EMIT_EVENT,
@@ -1397,6 +1427,7 @@ class PluginConnectionHandler(handler.Handler):
         session: dict[str, Any],
         query_id: int,
         query_uuid: str | None = None,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
         query_ref: dict[str, Any] = {"query_id": query_id}
         if query_uuid is not None:
@@ -1409,10 +1440,23 @@ class PluginConnectionHandler(handler.Handler):
                 "session": session,
                 **query_ref,
             },
-            timeout=LONG_RUNNING_OPERATION_TIMEOUT,
+            timeout=LONG_RUNNING_OPERATION_TIMEOUT if timeout is None else timeout,
         )
 
         return resp
+
+    async def trigger_scheduled_task(
+        self,
+        data: dict[str, Any],
+        *,
+        timeout: float = LONG_RUNNING_OPERATION_TIMEOUT,
+    ) -> dict[str, Any]:
+        return await self.call_action(
+            RuntimeToPluginAction.TRIGGER_SCHEDULED_TASK,
+            data,
+            timeout=timeout,
+            cancel_peer_on_cancel=True,
+        )
 
     async def execute_command(
         self, command_context: dict[str, Any]
@@ -1442,6 +1486,10 @@ class PluginConnectionHandler(handler.Handler):
         For debug plugins, this will trigger reconnection.
         For production plugins, this is just a notification before shutdown.
         """
+        from langbot_plugin.runtime.io.connections.stdio import StdioConnection
+
+        if isinstance(self.conn, StdioConnection):
+            self.conn.expecting_eof = True
         resp = await self.call_action(
             RuntimeToPluginAction.SHUTDOWN,
             {},
